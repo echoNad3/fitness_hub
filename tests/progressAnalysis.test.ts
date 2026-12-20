@@ -203,6 +203,33 @@ test('summary stats use the selected period for totals, completion, weekly avera
   assert.equal(all.averageDuration, 52.5 * 60 * 1000)
 })
 
+test('56 workouts in 163 days give the same weekly rate for six months, one year and all history', () => {
+  const sessions = Array.from({ length: 56 }, (_, i) => {
+    const workout = session(String(i), 1 + i * 162 / 55, 32, 8, 'success')
+    return { ...workout, finishedAt: workout.createdAt + 78 * 60_000 }
+  })
+  const completed = new Set(sessions.slice(0, 45).map(workout => workout.id))
+  for (const period of ['6-months', '1-year', 'all'] as const) {
+    assert.deepEqual(buildProgressStats(sessions, completed, period, NOW), {
+      total: 56, completionRate: 80, perWeek: 2.4, averageDuration: 78 * 60_000,
+    })
+  }
+})
+
+test('weekly rate uses the selected program’s history, including later breaks and a one-week minimum', () => {
+  const sessions = [
+    { ...session('other', 400, 30, 7, 'success'), programId: 'old' },
+    { ...session('first', 28, 30, 7, 'success'), programId: 'new' },
+    { ...session('future', -7, 30, 7, 'success'), programId: 'new' },
+    { ...session('today', 0, 30, 7, 'success'), programId: 'today' },
+  ]
+  const rate = (programId: string) => buildProgressStats(sessions, new Set(), '3-months', NOW, programId).perWeek
+  assert.equal(rate('new'), 0.25)
+  assert.equal(rate('today'), 1)
+  assert.equal(rate('old'), 0)
+  assert.equal(rate('all'), 0.16)
+})
+
 test('summary duration ignores workouts over 3 hours while keeping the workout in other stats', () => {
   const createdAt = NOW - DAY
   const sessions = [

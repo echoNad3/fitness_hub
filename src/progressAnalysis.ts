@@ -160,24 +160,19 @@ export function buildProgressStats(
   now: number,
   programId: string | 'all' = 'all',
 ): ProgressStats {
-  const periodLength = period === 'all' ? null : PERIOD_MILLISECONDS[period]
-  const cutoff = periodLength === null ? Number.NEGATIVE_INFINITY : now - periodLength
-  const filtered = sessions.filter(
-    (session) =>
-      session.createdAt >= cutoff &&
-      session.createdAt <= now &&
-      (programId === 'all' || session.programId === programId),
+  const cutoff = period === 'all' ? Number.NEGATIVE_INFINITY : now - PERIOD_MILLISECONDS[period]
+  const history = sessions.filter(
+    session => session.createdAt <= now && (programId === 'all' || session.programId === programId),
   )
+  const filtered = period === 'all' ? history : history.filter(session => session.createdAt >= cutoff)
   const completed = filtered.filter((session) => completedSessionIds.has(session.id)).length
   const durations = filtered.flatMap((session) => {
     const duration = recordedWorkoutDurationMilliseconds(session.createdAt, session.finishedAt)
     return duration === null ? [] : [duration]
   })
-  const oldest = filtered.reduce<number | null>(
-    (value, session) => (value === null ? session.createdAt : Math.min(value, session.createdAt)),
-    null,
-  )
-  const span = periodLength ?? (oldest === null ? WEEK_MILLISECONDS : Math.max(WEEK_MILLISECONDS, now - oldest))
+  // Exclude time before tracking began, but count breaks within the selected period.
+  const firstWorkout = history.reduce((first, session) => Math.min(first, session.createdAt), now)
+  const span = Math.max(WEEK_MILLISECONDS, now - Math.max(cutoff, firstWorkout))
 
   return {
     total: filtered.length,
