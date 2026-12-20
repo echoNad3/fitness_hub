@@ -2,7 +2,7 @@ import { Capacitor, registerPlugin } from '@capacitor/core'
 
 export const MAX_BACKUP_BYTES = 10 * 1024 * 1024
 
-type BackupFileResult = {
+export type BackupFileResult = {
   cancelled?: boolean
   contents?: string
   name?: string
@@ -15,6 +15,7 @@ export class BackupExportError extends Error {}
 
 interface BackupFilesPlugin {
   open(): Promise<BackupFileResult>
+  cancelOpen(): Promise<void>
   save(options: { contents: string; filename: string }): Promise<BackupFileResult>
 }
 
@@ -84,6 +85,10 @@ export async function saveBackupFile(contents: string, filename: string): Promis
     // Keep the link and blob alive while mobile browsers confirm and consume the download.
     window.setTimeout(() => { anchor.remove(); URL.revokeObjectURL(url) }, 60_000)
   }
+}
+
+export function cancelBackupRead() {
+  if (hasNativeBackupFiles()) void BackupFiles.cancelOpen().catch(() => undefined)
 }
 
 export async function openNativeBackupFile(): Promise<BackupFileResult> {

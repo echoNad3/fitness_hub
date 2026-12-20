@@ -1,3 +1,4 @@
+import { cloneWorkoutData } from './workoutValues.ts'
 import { clampRestValue } from './domain.ts'
 import type { ExerciseVariant } from './workoutTypes.ts'
 
@@ -93,7 +94,7 @@ export function normalizeProgramState(
     templates.every((template) => assignedWorkoutIds.includes(template.id))
 
   const programs: WorkoutProgram[] = validSupplied
-    ? structuredClone(supplied)
+    ? cloneWorkoutData(supplied)
     : [{
         id: LEGACY_PROGRAM_ID,
         name: 'Current program',
@@ -109,7 +110,7 @@ export function normalizeProgramState(
 }
 
 export function snapshotWorkoutForSession(template: WorkoutTemplate, session: SessionLike): WorkoutTemplate {
-  const snapshot = structuredClone(template)
+  const snapshot = cloneWorkoutData(template)
   snapshot.groups = snapshot.groups.map((group) => {
     const sessionGroup = session.groupEntries[group.id]
     return {

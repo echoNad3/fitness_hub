@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.CancellationSignal;
 import android.provider.OpenableColumns;
 
 import androidx.activity.result.ActivityResult;
@@ -29,6 +30,12 @@ public class BackupFilesPlugin extends Plugin {
 
     private static final int MAX_BACKUP_BYTES = 10 * 1024 * 1024;
     private static final String JSON_MIME = "application/json";
+    private static final class PendingRead {
+        final CancellationSignal signal = new CancellationSignal();
+        volatile InputStream stream;
+        volatile boolean cancelled;
+    }
+    private volatile PendingRead pendingRead;
     private static final String STAGED_FILE = "stagedBackupFile";
 
     @PluginMethod
@@ -146,7 +153,48 @@ public class BackupFilesPlugin extends Plugin {
             return;
         }
 
-        long declaredSize = fileSize(uri);
+        // Document providers may block on network I/O. Keep both the UI and the Capacitor
+        // plugin queue free so Back and the rest alarm still work while the file is opening.
+        PendingRead pending = new PendingRead();
+        pendingRead = pending;
+        new Thread(() -> {
+            try {
+                readBackup(call, uri, pending);
+            } finally {
+                pending.stream = null;
+                if (pendingRead == pending) pendingRead = null;
+            }
+        }, "FitnessBackupReader").start();
+    }
+
+    @PluginMethod
+    public void cancelOpen(PluginCall call) {
+        cancelPendingRead();
+        call.resolve();
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        cancelPendingRead();
+        super.handleOnDestroy();
+    }
+
+    private void cancelPendingRead() {
+        PendingRead pending = pendingRead;
+        if (pending == null) return;
+        pending.cancelled = true;
+        new Thread(() -> {
+            pending.signal.cancel();
+            InputStream stream = pending.stream;
+            if (stream != null) {
+                try { stream.close(); } catch (Exception ignored) { }
+            }
+        }, "FitnessBackupCancel").start();
+    }
+
+    private void readBackup(PluginCall call, Uri uri, PendingRead pending) {
+        long declaredSize = fileSize(uri, pending.signal);
+        if (pending.cancelled) { call.resolve(cancelledResult()); return; }
         if (declaredSize > MAX_BACKUP_BYTES) {
             call.reject("The backup file is too large.");
             return;
@@ -154,11 +202,14 @@ public class BackupFilesPlugin extends Plugin {
 
         try (InputStream input = getContext().getContentResolver().openInputStream(uri);
              ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            pending.stream = input;
+            if (pending.cancelled) { call.resolve(cancelledResult()); return; }
             if (input == null) throw new IllegalStateException("No input stream");
             byte[] buffer = new byte[8192];
             int read;
             int total = 0;
             while ((read = input.read(buffer)) != -1) {
+                if (pending.cancelled) { call.resolve(cancelledResult()); return; }
                 total += read;
                 if (total > MAX_BACKUP_BYTES) {
                     call.reject("The backup file is too large.");
@@ -169,41 +220,27 @@ public class BackupFilesPlugin extends Plugin {
 
             JSObject result = new JSObject();
             result.put("contents", output.toString(StandardCharsets.UTF_8.name()));
-            result.put("name", fileName(uri));
-            call.resolve(result);
+            call.resolve(pending.cancelled ? cancelledResult() : result);
         } catch (Exception error) {
-            call.reject("The backup file could not be read.", error);
+            if (pending.cancelled) call.resolve(cancelledResult());
+            else call.reject("The backup file could not be read.", error);
         }
     }
 
-    private long fileSize(Uri uri) {
+    private long fileSize(Uri uri, CancellationSignal signal) {
         try (Cursor cursor = getContext().getContentResolver().query(
                 uri,
                 new String[] { OpenableColumns.SIZE },
                 null,
                 null,
-                null
+                null,
+                signal
         )) {
             if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) return cursor.getLong(0);
         } catch (Exception ignored) {
             // Some document providers do not expose a size. The bounded stream read still protects us.
         }
         return -1;
-    }
-
-    private String fileName(Uri uri) {
-        try (Cursor cursor = getContext().getContentResolver().query(
-                uri,
-                new String[] { OpenableColumns.DISPLAY_NAME },
-                null,
-                null,
-                null
-        )) {
-            if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) return cursor.getString(0);
-        } catch (Exception ignored) {
-            // The name is only informational.
-        }
-        return "fitness-hub-backup.json";
     }
 
     private static String safeFilename(String filename) {

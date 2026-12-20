@@ -205,3 +205,16 @@ test('orphaned local swap links are repaired without weakening backup validation
     hidden: false,
   })
 })
+
+test('a session exercise must belong to its own recorded group', () => {
+  const snapshot = template('workout-a')
+  const group = snapshot.groups[0].id
+  const session = {
+    id: 'one', workoutId: snapshot.id, createdAt: 123, workoutSnapshot: snapshot,
+    groupEntries: { [group]: { activeVariantId: 'other', entries: { other: { weight: 20 } } } },
+  }
+  assert.equal(isValidBackup({ sessions: [session] }), false)
+  assert.equal(isValidBackup({ sessions: [{ ...session, groupEntries: {
+    [group]: { activeVariantId: group, entries: { [group]: { weight: 0 } } },
+  } }] }), true)
+})

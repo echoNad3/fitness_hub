@@ -1,5 +1,14 @@
-﻿import { useEffect, useMemo, useRef, useState } from 'react'
-import { lazy, Suspense, useCallback } from 'react'
+﻿import { cloneWorkoutData, parseWeight, scrollBehavior } from './workoutValues'
+import { CloudWriteConflictError } from './cloudWrite'
+import { canonicalRecoveryJson } from './recovery'
+import { recoveryReady, quarantinedIds } from './recoveryStorage'
+import { preserveDamagedAccount, watchWorkoutStorage, workoutOwner, workoutTimestamp, staleWorkoutTab, waitForWorkoutWrites, flagDamagedWorkout } from './workoutStorage'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { ErrorBoundary } from './ErrorBoundary'
+import { useCallback, useEffectEvent } from 'react'
+// Load these with Home. An update can retire the old chunks while a workout is open offline.
+import WorkoutEditorList from './WorkoutEditorList'
+import ProgressAnalysisScreen from './ProgressAnalysisScreen'
 import type { ChangeEvent, ReactNode } from 'react'
 import './App.css'
 import './workout.css'
@@ -53,6 +62,8 @@ import { getStored, removeStored, setStored } from './storage'
 import { haptics } from './haptics'
 import { Dialog } from './Dialog'
 import {
+  type BackupFileResult,
+  cancelBackupRead,
   BackupExportError,
   backupByteLength,
   backupFilename,
@@ -108,8 +119,6 @@ import {
   type WorkoutTemplate,
 } from './programs'
 
-const WorkoutEditorList = lazy(() => import('./WorkoutEditorList'))
-const ProgressAnalysisScreen = lazy(() => import('./ProgressAnalysisScreen'))
 
 type SessionExercise = {
   weight: number
@@ -237,7 +246,7 @@ type AppUpdateUiState =
   | AppUpdateState
   | { status: 'checking' | 'unsupported'; progress: number; detail?: string; build?: number }
 
-const LOCAL_UPDATED_KEY = 'fitness-hub-v1-updated-at'
+
 // The account this device last synced with. Lets us tell a continuation (same account → auto
 // last-write-wins) from a first sign-in to an account that already has data while this device holds
 // its own unsynced changes (→ ask the user which to keep instead of silently overwriting one).
@@ -783,7 +792,24 @@ function DurationEditor({
 }
 
 function App() {
-  const [data, setData] = useState<AppData>(loadData)
+  const [committed, setCommitted] = useState<AppData>(loadData)
+  const [draft, setDraft] = useState<AppData | null>(null)
+  const data = draft ?? committed
+  const draftRef = useRef(draft)
+  const committedRef = useRef(committed)
+  const commitLock = useRef(false)
+  const setData = (update: AppData | ((current: AppData) => AppData)) => {
+    if (commitLock.current) return
+    const base = draftRef.current ?? committedRef.current
+    const next = typeof update === 'function' ? update(base) : update
+    if (draftRef.current) {
+      draftRef.current = next
+      setDraft(next)
+    } else {
+      committedRef.current = next
+      setCommitted(next)
+    }
+  }
   templatesRef = data.templates
   currentSessionIdsRef = new Set(
     Object.values(data.currentSessionByWorkout).filter((sessionId): sessionId is string => typeof sessionId === 'string'),
@@ -797,7 +823,8 @@ function App() {
   const [editDirty, setEditDirty] = useState(false)
   const [cloudUser, setCloudUser] = useState<CloudUser | null>(null)
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle')
-  const [syncConflict, setSyncConflict] = useState<{ remote: CloudState; remoteUpdatedAt: number } | null>(null)
+  const [syncConflict, setSyncConflict] = useState<{ remote: CloudState; remoteUpdatedAt: number; local: AppData; userId: string } | null>(null)
+  const choiceRef = useRef<{ conflict: NonNullable<typeof syncConflict>; keep: 'device' | 'account' } | null>(null)
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string
     message: string
@@ -826,11 +853,11 @@ function App() {
   const [editingProgramWorkoutId, setEditingProgramWorkoutId] = useState<string | null>(null)
   const [plannerExpandedId, setPlannerExpandedId] = useState('')
   // When this device last completed a successful sync — shown on the home account row.
-  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => {
-    const stored = Number(getStored(LAST_SYNCED_KEY))
-    return Number.isFinite(stored) && stored > 0 ? stored : null
-  })
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null)
   const [initialRestTimer] = useState(() => parseStoredRestTimer(getStored(REST_TIMER_KEY), Date.now()))
+  const restOwner = useRef(initialRestTimer?.sessionId ??
+    (initialRestTimer && Object.values(committed.currentSessionByWorkout).length === 1
+      ? Object.values(committed.currentSessionByWorkout)[0] : undefined))
   const [restSeconds, setRestSeconds] = useState(() =>
     initialRestTimer
       ? restSecondsRemaining(initialRestTimer.endsAt, Date.now())
@@ -847,14 +874,24 @@ function App() {
   // Inline result note for the Export/Import backup rows (shown in place of the row subtitle, like
   // the Test vibration row) — the app never uses browser alert/confirm popups.
   const [backupMessage, setBackupMessage] = useState<{ target: 'export' | 'import'; text: string; error?: boolean } | null>(null)
+  const backupRequest = useRef(0)
   const [backupBusy, setBackupBusy] = useState<'export' | 'import' | null>(null)
-  const [recoveryStore, setRecoveryStore] = useState<RecoveryStore>(() => loadRecoveryStore(isValidBackup))
+  const [archive, setRecoveryStore] = useState<RecoveryStore>(() => loadRecoveryStore(isValidBackup))
+  const recoveryStore = useMemo(() => ({ ...archive, copies: archive.copies.filter(copy =>
+    !copy.owner || copy.owner === cloudUser?.id) }), [archive, cloudUser?.id])
   const [recoveryDialog, setRecoveryDialog] = useState<RecoveryDialog | null>(null)
   const [recoverySyncStatus, setRecoverySyncStatus] = useState<RecoverySyncStatus>('device-only')
   const [recoveryError, setRecoveryError] = useState('')
   const [recoveryLocalError, setRecoveryLocalError] = useState(() => !recoveryStorageUsage().available)
   const [recoveryMessage, setRecoveryMessage] = useState('')
-  const [storageError, setStorageError] = useState(false)
+  const [storageError, setStorageError] = useState(() => !workoutDataLoadedSafely())
+  const unsaved = useRef(false)
+  const [editError, setEditError] = useState('')
+  const invalidWeights = useRef(new Set<string>())
+  const [editingBusy, setEditingBusy] = useState(false)
+  const authGeneration = useRef(0)
+  const accountGeneration = useRef(0)
+  const [accountRepair, setAccountRepair] = useState<CloudState | null>(null)
   const [latestApk, setLatestApk] = useState<LatestApk | null>(readCachedLatestApk)
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateUiState>({ status: 'checking', progress: 0 })
   const [displayedDownloadProgress, setDisplayedDownloadProgress] = useState(0)
@@ -871,6 +908,7 @@ function App() {
   const homePullDistanceRef = useRef(0)
   const homeRefreshRunningRef = useRef(false)
   const versionCheckAtRef = useRef(0)
+  const versionController = useRef<AbortController | null>(null)
   const previousScreenNameRef = useRef<Screen['name'] | null>(null)
   const backupInputRef = useRef<HTMLInputElement>(null)
   const scrollTimer = useRef<number | null>(null)
@@ -926,11 +964,7 @@ function App() {
   editModeRef.current = editMode
   const editDirtyRef = useRef(editDirty)
   editDirtyRef.current = editDirty
-  // Pre-edit snapshot of the routine + sessions, so discarding edit mode can roll them back.
-  const editSnapshotRef = useRef<Pick<
-    AppData,
-    'templates' | 'sessions' | 'variantPrefs' | 'baselineResults'
-  > | null>(null)
+  const editSnapshotRef = useRef<AppData | null>(null)
   const dialogOpenRef = useRef(dialogOpen)
   dialogOpenRef.current = dialogOpen
   const syncConflictRef = useRef(syncConflict)
@@ -942,17 +976,16 @@ function App() {
   dataRef.current = data
   const cloudUserRef = useRef(cloudUser)
   cloudUserRef.current = cloudUser
-  const recoveryStoreRef = useRef(recoveryStore)
-  recoveryStoreRef.current = recoveryStore
-  const lastPersistedDataRef = useRef(data)
-  const applyingRemoteTimestampRef = useRef<number | null>(null)
+  const recoveryStoreRef = useRef(archive)
+  const lastPersistedDataRef = useRef<AppData | null>(null)
+  const syncedVersion = useRef<string | null>(null)
   const syncReadyRef = useRef(false)
   const queueCloudPushRef = useRef<() => void>(() => undefined)
   const queueRecoverySyncRef = useRef<() => void>(() => undefined)
   const [initialSyncTimestamp] = useState(() => {
     const initialData = buildInitialData()
     return initialLocalTimestamp(
-      getStored(LOCAL_UPDATED_KEY),
+      String(workoutTimestamp()),
       hasMeaningfulLocalData(data, initialData),
       Date.now(),
     )
@@ -964,10 +997,16 @@ function App() {
     if (!force && now - versionCheckAtRef.current < 30_000) return
     versionCheckAtRef.current = now
 
+    versionController.current?.abort()
+    const controller = new AbortController()
+    versionController.current = controller
+    const { signal } = controller
+    const timeout = window.setTimeout(() => controller.abort(), 14_500)
+    const aborted = new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
     const tasks: Promise<unknown>[] = [
-      fetchLatestApk()
+      fetchLatestApk(signal)
         .then((latest) => {
-          if (latest) setLatestApk(latest)
+          if (latest && !signal.aborted) setLatestApk(latest)
         })
         .catch(() => undefined),
     ]
@@ -977,13 +1016,14 @@ function App() {
         CapacitorApp.getInfo()
           .then((info) => {
             const build = Number(info.build)
-            if (Number.isFinite(build) && build > 0) setInstalledBuild(build)
+            if (!signal.aborted && Number.isFinite(build) && build > 0) setInstalledBuild(build)
           })
           .catch(() => undefined),
       )
     }
 
-    await Promise.all(tasks)
+    try { await Promise.race([Promise.all(tasks), aborted]) }
+    finally { window.clearTimeout(timeout) }
   }, [])
 
   const refreshMainMenu = useCallback(async (animated: boolean) => {
@@ -1015,7 +1055,7 @@ function App() {
       }
     }
     // The user may have left Home or opened a dialog while the update downloaded.
-    if (updateReady && screenRef.current.name === 'main' && !dialogOpenRef.current &&
+    if (updateReady && screenRef.current.name === 'main' && !dialogOpenRef.current && !unsaved.current && !staleWorkoutTab() &&
       !editModeRef.current && document.visibilityState === 'visible') {
       window.location.reload()
     }
@@ -1025,7 +1065,7 @@ function App() {
   const markSynced = () => {
     const now = Date.now()
     setLastSyncedAt(now)
-    setStored(LAST_SYNCED_KEY, String(now))
+    if (cloudUserRef.current) setStored(LAST_SYNCED_KEY + ':' + cloudUserRef.current.id, String(now))
   }
 
   const finishManualSync = (success: boolean) => {
@@ -1038,46 +1078,42 @@ function App() {
   }
 
   queueCloudPushRef.current = () => {
-    const user = cloudUserRef.current
-    if (!supabase || !user || !syncReadyRef.current) {
-      return
-    }
-
-    if (syncTimer.current !== null) {
-      window.clearTimeout(syncTimer.current)
-    }
-
+    if (!cloudUserRef.current || !supabase || unsaved.current) return
+    if (syncTimer.current !== null) window.clearTimeout(syncTimer.current)
     setSyncStatus('syncing')
-    setSyncError('')
-    syncTimer.current = window.setTimeout(async () => {
-      const activeUser = cloudUserRef.current
-      if (!activeUser || activeUser.id !== user.id || !syncReadyRef.current) {
-        return
-      }
+    syncTimer.current = window.setTimeout(() => setSyncAttempt(n => n + 1), SYNC_DEBOUNCE_MS)
+  }
 
-      const payload = dataRef.current
-      const pushedAt = localUpdatedAtRef.current
-      try {
-        await saveCloudState(user.id, payload, pushedAt)
-        if (cloudUserRef.current?.id !== user.id) {
-          return
-        }
-
-        markSynced()
-        finishManualSync(true)
-        if (localUpdatedAtRef.current > pushedAt) {
-          queueCloudPushRef.current()
-        } else {
-          setSyncStatus('synced')
-        }
-      } catch (error) {
-        if (cloudUserRef.current?.id === user.id) {
-          setSyncStatus('error')
-          setSyncError(errorMessage(error))
-        }
-        finishManualSync(false)
+  // Destructive actions only change the screen after IndexedDB's complete event.
+  const commitReplacement = async (
+    next: AppData, remoteTime?: number, guard: () => boolean = () => true,
+    repair = false,
+  ) => {
+    if (commitLock.current || !guard()) return false
+    const fail = (message: string) => {
+      setConfirmDialog(current => current ? { ...current, message } : current)
+      setEditError(message)
+      return false
+    }
+    if (!isValidBackup(next)) return fail('Some workout details are invalid. Nothing changed.')
+    commitLock.current = true
+    try {
+      const now = remoteTime ?? nextLocalTimestamp(localUpdatedAtRef.current, Date.now())
+      const owner = remoteTime !== undefined || syncReadyRef.current ? cloudUserRef.current?.id ?? null : null
+      const ok = await persistWorkoutData(next, now, owner, guard, repair)
+      if (!ok) {
+        setStorageError(true)
+        return fail('Could not save this change. Your previous data is still on this device. Try again.')
       }
-    }, SYNC_DEBOUNCE_MS)
+      localUpdatedAtRef.current = now
+      lastPersistedDataRef.current = next
+      committedRef.current = next
+      setCommitted(next)
+      unsaved.current = false
+      setStorageError(false)
+      if (remoteTime === undefined) queueCloudPushRef.current()
+      return true
+    } finally { commitLock.current = false }
   }
 
   const applyRecoveryStore = (
@@ -1085,6 +1121,7 @@ function App() {
     changedLocally: boolean,
   ) => {
     const write = recoveryWriteQueueRef.current.then(async () => {
+      await recoveryReady()
       const next = typeof update === 'function' ? update(recoveryStoreRef.current) : update
       if (next === recoveryStoreRef.current) return true
       const persisted = await persistRecoveryStore(next)
@@ -1107,9 +1144,11 @@ function App() {
   const storeRecoveryCopy = async (
     reason: RecoveryReason,
     sourceData: AppData = dataRef.current,
+    owner = syncReadyRef.current ? cloudUserRef.current?.id : undefined,
   ) => {
     try {
       const snapshot = createRecoverySnapshot(sourceData, reason, { id: createId(), now: Date.now() })
+      if (owner) snapshot.owner = owner
       let created = false
       if (!await applyRecoveryStore((current) => {
         const result = addRecoverySnapshot(current, snapshot)
@@ -1126,16 +1165,18 @@ function App() {
     }
   }
 
-  const preserveCloudReplacement = async (sourceData: AppData) => {
+  const preserveCloudReplacement = async (sourceData: AppData, accountCopy = false) => {
     const userId = cloudUserRef.current?.id
     if (!userId) return false
     try {
       await preserveBeforeCloudReplacement({
         data: sourceData,
-        saveLocal: async () => await storeRecoveryCopy('before-cloud-replace', sourceData) !== 'error',
+        saveLocal: async () => await storeRecoveryCopy('before-cloud-replace', sourceData, accountCopy ? userId : undefined) !== 'error',
         saveCloud: async () => {
           if (cloudUserRef.current?.id !== userId) throw new Error('Account changed. Retry sync.')
+          if (!accountCopy && (getStored(SYNCED_ACCOUNT_KEY) !== userId || (workoutOwner() !== undefined && workoutOwner() !== userId))) throw new Error('Save a local backup before switching accounts.')
           const index = await loadCloudRecoveryIndex(userId)
+          if (cloudUserRef.current?.id !== userId) throw new Error('Account changed. Retry sync.')
           const now = index.reduce((latest, copy) => Number.isFinite(copy.createdAt) ? Math.max(latest, copy.createdAt + 1) : latest, Date.now())
           const snapshot = createRecoverySnapshot(sourceData, 'before-cloud-replace', { id: createId(), now })
           await saveCloudRecoverySnapshots(userId, [snapshot])
@@ -1153,7 +1194,7 @@ function App() {
 
   const syncRecoveryCopies = async () => {
     const user = cloudUserRef.current
-    if (!supabase || !user) {
+    if (!supabase || !user || !syncReadyRef.current) {
       setRecoverySyncStatus('device-only')
       return
     }
@@ -1166,61 +1207,77 @@ function App() {
     recoverySyncQueuedRef.current = false
     setRecoverySyncStatus('syncing')
     setRecoveryError('')
-    const revision = recoveryRevisionRef.current
-    const local = recoveryStoreRef.current
-
+    const generation = accountGeneration.current
+    const active = () => generation === accountGeneration.current && cloudUserRef.current?.id === user.id && syncReadyRef.current
     try {
       const [remoteIndex, remoteDeletedIds] = await Promise.all([
         loadCloudRecoveryIndex(user.id),
         loadCloudRecoveryDeletedIds(user.id),
       ])
-      const knownDeletedIds = [...new Set([...remoteDeletedIds, ...local.deletedIds])]
-      const missingIds = missingRecoveryIds(local.copies, remoteIndex, knownDeletedIds)
-      const remoteRaw = await loadCloudRecoverySnapshots(user.id, missingIds)
-      const downloaded = remoteRaw.filter((value): value is RecoverySnapshot => isRecoverySnapshot(value, isValidBackup))
-      const localById = new Map(local.copies.map(copy => [copy.id, copy]))
-      const remote = [
-        ...downloaded,
-        ...remoteIndex.flatMap(meta => {
-          const cached = localById.get(meta.id)
-          return cached && cached.hash === meta.hash ? [{ ...cached,
-            retention: isProtectedRecoveryCopy(cached) || isProtectedRecoveryCopy(meta) ? 'protected' as const : 'rolling' as const,
-          }] : []
-        }),
-      ]
-      const merged = mergeRecoverySnapshots(local.copies, remote, knownDeletedIds)
-      const deleteIds = [...new Set([
-        ...knownDeletedIds,
-        ...merged.prunedIds,
-      ])]
-
-      await saveCloudRecoverySnapshots(user.id, pendingRecoveryUploads(merged.copies, remoteIndex))
-      const remoteDeletedSet = new Set(remoteDeletedIds)
-      await saveCloudRecoveryDeletedIds(user.id, deleteIds.filter(id => !remoteDeletedSet.has(id)))
-      const deletedSet = new Set(deleteIds)
-      await deleteCloudRecoverySnapshots(user.id, remoteIndex.filter(copy => deletedSet.has(copy.id)).map(copy => copy.id))
-      if (cloudUserRef.current?.id !== user.id) return
-
-      const stored = await applyRecoveryStore((current) => {
-        const changedWhileSyncing = recoveryRevisionRef.current !== revision
-        const currentMerged = mergeRecoverySnapshots(current.copies, merged.copies, [...new Set([...current.deletedIds, ...deleteIds])])
-        return {
-          copies: currentMerged.copies,
-          deletedIds: changedWhileSyncing
-            ? [...new Set([...current.deletedIds, ...currentMerged.prunedIds])]
-            : [],
-        }
-      },
-        false,
-      )
-      if (!stored) throw new Error('Recovery copies could not be saved on this device.')
-      if (downloaded.length < remoteRaw.length) setRecoveryError('Some account copies could not be verified. They were left unchanged in your account.')
-
-      if (recoveryRevisionRef.current !== revision) {
-        recoverySyncQueuedRef.current = true
-      } else {
-        setRecoverySyncStatus('synced')
+      await recoveryReady()
+      await recoveryWriteQueueRef.current
+      if (!active()) return
+      const revision = recoveryRevisionRef.current
+      const archive = recoveryStoreRef.current
+      const local = archive.copies.filter(c => c.owner === user.id)
+      const pending = Object.entries(archive.pendingDeletes ?? {}).filter(([,owner]) => owner === user.id).map(([id]) => id)
+      const legacy = new Map(archive.copies.filter(c => !c.owner).map(c => [c.id, c]))
+      const blocked = new Set([...quarantinedIds(), ...archive.copies.filter(c => c.owner && c.owner !== user.id).map(c => c.id)])
+      const knownDeletedIds = [...new Set([...remoteDeletedIds, ...pending])]
+      const missing = missingRecoveryIds(local, remoteIndex, knownDeletedIds).filter(id => !blocked.has(id))
+      const byId = new Map(local.map(c => [c.id, c]))
+      // Verify remote payloads before pinning or deleting them, even on a matching index hash.
+      const inspect = [...new Set([...missing, ...remoteIndex.filter(meta => pending.includes(meta.id) ||
+        (byId.has(meta.id) && isProtectedRecoveryCopy(byId.get(meta.id)!) && !isProtectedRecoveryCopy(meta))).map(m => m.id)])]
+      const raw = await loadCloudRecoverySnapshots(user.id, inspect)
+      if (!active()) return
+      const valid = new Map(raw.filter((c): c is RecoverySnapshot => isRecoverySnapshot(c, isValidBackup)).map(c => [c.id, c]))
+      for (const id of inspect) {
+        const c = valid.get(id)
+        const previous = byId.get(id) ?? legacy.get(id)
+        if (!c || (previous && (previous.hash !== c.hash ||
+          canonicalRecoveryJson(previous.data) !== canonicalRecoveryJson(c.data)))) blocked.add(id)
       }
+      const remote = remoteIndex.flatMap(meta => {
+        // A pre-upgrade device copy can already exist in this account. Verify both
+        // payloads, keep the device copy private, and never upload it implicitly.
+        if (blocked.has(meta.id) || legacy.has(meta.id)) return []
+        const copy = valid.get(meta.id) ?? byId.get(meta.id)
+        return copy ? [{ ...copy, owner: user.id,
+          retention: isProtectedRecoveryCopy(copy) || isProtectedRecoveryCopy(meta) ? 'protected' as const : 'rolling' as const,
+        }] : []
+      })
+      const merged = mergeRecoverySnapshots(local, remote, knownDeletedIds)
+      const changed = () => {
+        if (!active()) return true
+        if (revision === recoveryRevisionRef.current) return false
+        recoverySyncQueuedRef.current = true
+        return true
+      }
+      if (changed()) return
+      // Inserting even a different snapshot can trigger server rotation.
+      if (remoteIndex.some(m => blocked.has(m.id))) throw new Error('Some account copies could not be verified. They were left unchanged in your account.')
+      const stillCurrent = () => !changed()
+      await saveCloudRecoverySnapshots(user.id, pendingRecoveryUploads(merged.copies, remoteIndex).filter(c => !blocked.has(c.id)), stillCurrent)
+      if (changed()) return
+      // Only explicit user deletions travel to the account. Server rotation has its own guard.
+      const deletions = pending.filter(id => !blocked.has(id))
+      await saveCloudRecoveryDeletedIds(user.id, deletions.filter(id => !remoteDeletedIds.includes(id)), stillCurrent)
+      if (changed()) return
+      await deleteCloudRecoverySnapshots(user.id, deletions, stillCurrent)
+      if (changed()) return
+      const stored = await applyRecoveryStore(current => {
+        if (changed()) return current
+        const ids = new Set(merged.copies.map(c => c.id))
+        return {
+          copies: [...current.copies.filter(c => c.owner !== user.id), ...merged.copies].sort((a,b) => b.createdAt - a.createdAt),
+          deletedIds: current.deletedIds.filter(id => !ids.has(id) && !deletions.includes(id)),
+          pendingDeletes: Object.fromEntries(Object.entries(current.pendingDeletes ?? {}).filter(([id]) => !deletions.includes(id))),
+        }
+      }, false)
+      if (changed()) return
+      if (!stored) throw new Error('Recovery copies could not be saved on this device.')
+      setRecoverySyncStatus('synced')
     } catch (error) {
       if (cloudUserRef.current?.id === user.id) {
         setRecoverySyncStatus('error')
@@ -1228,7 +1285,7 @@ function App() {
       }
     } finally {
       recoverySyncRunningRef.current = false
-      if (recoverySyncQueuedRef.current && cloudUserRef.current?.id === user.id) {
+      if (recoverySyncQueuedRef.current && syncReadyRef.current) {
         recoverySyncQueuedRef.current = false
         queueRecoverySyncRef.current()
       }
@@ -1236,7 +1293,7 @@ function App() {
   }
 
   queueRecoverySyncRef.current = () => {
-    if (!supabase || !cloudUserRef.current) {
+    if (!supabase || !cloudUserRef.current || !syncReadyRef.current) {
       setRecoverySyncStatus('device-only')
       return
     }
@@ -1275,7 +1332,8 @@ function App() {
   // Keep the one native launch window up until the real UI has mounted. The helper falls back to
   // Capacitor's old splash plugin when this web bundle runs inside an older APK.
   useEffect(() => {
-    void hideLaunchScreen()
+    let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(() => void hideLaunchScreen()) })
+    return () => cancelAnimationFrame(frame)
   }, [])
 
   useEffect(() => {
@@ -1385,24 +1443,29 @@ function App() {
       return
     }
     let active = true
-    let unsupported = false
+    let timer: number | undefined
     const poll = async () => {
-      if (unsupported) return
       try {
         const state = await AppUpdater.getStatus()
-        if (active) applyAppUpdateState(state)
+        if (!active) return
+        applyAppUpdateState(state)
+        if (state.status === 'downloading') timer = window.setTimeout(poll, 180)
       } catch {
-        unsupported = true
         if (active) setAppUpdateState({ status: 'unsupported', progress: 0 })
       }
     }
-    void poll()
-    const intervalId = window.setInterval(() => void poll(), 150)
+    const resume = () => {
+      window.clearTimeout(timer)
+      if (document.visibilityState === 'visible') void poll()
+    }
+    timer = window.setTimeout(poll, appUpdateState.status === 'downloading' ? 180 : 0)
+    document.addEventListener('visibilitychange', resume)
     return () => {
       active = false
-      window.clearInterval(intervalId)
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', resume)
     }
-  }, [apkDialogOpen])
+  }, [apkDialogOpen, appUpdateState.status])
 
   useEffect(() => {
     if (appUpdateState.status === 'ready') {
@@ -1426,64 +1489,66 @@ function App() {
     return () => window.clearInterval(intervalId)
   }, [appUpdateState.progress, appUpdateState.status])
 
-  useEffect(() => {
-    const persist = () => {
-      void persistWorkoutData(data, localUpdatedAtRef.current).then(saved => {
-        if (dataRef.current === data) setStorageError(!saved)
-      })
-    }
+  useEffect(() => watchWorkoutStorage(() => {
+    syncReadyRef.current = false
+    setStorageError(true)
+  }), [])
 
+  const retryLocalSave = async () => {
+    if (staleWorkoutTab()) return window.location.reload()
+    if (!workoutDataLoadedSafely()) return
+    const payload = committedRef.current
+    const saved = await persistWorkoutData(payload, localUpdatedAtRef.current, syncReadyRef.current ? cloudUserRef.current?.id ?? null : null)
+    if (committedRef.current !== payload) return
+    setStorageError(!saved)
+    unsaved.current = !saved
+    if (saved) queueCloudPushRef.current()
+  }
+
+  useEffect(() => {
     const previous = lastPersistedDataRef.current
-    if (previous === data) {
-      persist()
-      return
+    if (previous === committed || !workoutDataLoadedSafely()) return
+    lastPersistedDataRef.current = committed
+    const changed = previous && isMeaningfulChange(previous, committed)
+    if (changed) {
+      localUpdatedAtRef.current = nextLocalTimestamp(localUpdatedAtRef.current, Date.now())
+      unsaved.current = true
     }
-    lastPersistedDataRef.current = data
-
-    const remoteTimestamp = applyingRemoteTimestampRef.current
-    if (remoteTimestamp !== null) {
-      applyingRemoteTimestampRef.current = null
-      localUpdatedAtRef.current = remoteTimestamp
-      setStored(LOCAL_UPDATED_KEY, String(remoteTimestamp))
-      persist()
-      return
-    }
-
-    // Pure UI bookkeeping (scroll position, expanded exercise) persists locally above but must not
-    // advance the sync timestamp or upload — see isMeaningfulChange for why.
-    if (!isMeaningfulChange(previous, data)) {
-      persist()
-      return
-    }
-
-    const completedNow = data.sessions.some((session) => {
-      const prior = previous.sessions.find((candidate) => candidate.id === session.id)
-      return session.finishedAt !== undefined && prior?.finishedAt === undefined
+    const updatedAt = localUpdatedAtRef.current
+    const owner = changed ? (syncReadyRef.current ? cloudUserRef.current?.id ?? null : null) : workoutOwner()
+    void persistWorkoutData(committed, updatedAt, owner).then(saved => {
+      if (previous && saved && changed && previous.sessions !== committed.sessions) {
+        const closed = new Set(previous.sessions.filter(s => s.finishedAt !== undefined).map(s => s.id))
+        if (committed.sessions.some(s => s.finishedAt !== undefined && !closed.has(s.id)) &&
+          automaticRecoveryDue(recoveryStoreRef.current.copies.filter(c => c.owner === owner), Date.now())) {
+          void storeRecoveryCopy('automatic', committed, owner ?? undefined)
+        }
+      }
+      if (committedRef.current !== committed) return
+      setStorageError(!saved)
+      if (!saved) {
+        if (previous) { unsaved.current = true; setSyncStatus('error'); setSyncError('Save failed on this device. Retry before syncing.') }
+        return
+      }
+      const dirty = unsaved.current
+      unsaved.current = false
+      if (dirty) queueCloudPushRef.current()
     })
-    if (completedNow && automaticRecoveryDue(recoveryStoreRef.current.copies, Date.now())) {
-      void storeRecoveryCopy('automatic', data)
-    }
-
-    const updatedAt = nextLocalTimestamp(localUpdatedAtRef.current, Date.now())
-    localUpdatedAtRef.current = updatedAt
-    setStored(LOCAL_UPDATED_KEY, String(updatedAt))
-    persist()
-    queueCloudPushRef.current()
-  }, [data])
+  }, [committed])
 
   useEffect(() => {
-    if (localUpdatedAtRef.current > 0 && !getStored(LOCAL_UPDATED_KEY)) {
-      setStored(LOCAL_UPDATED_KEY, String(localUpdatedAtRef.current))
-    }
-  }, [])
-
-  useEffect(() => {
-    if (
-      recoveryStoreRef.current.copies.length === 0 &&
-      hasMeaningfulLocalData(dataRef.current, buildInitialData())
-    ) {
-      void storeRecoveryCopy('automatic', dataRef.current)
-    }
+    let active = true
+    void recoveryReady().then(() => {
+      if (!active) return
+      const latest = loadRecoveryStore(isValidBackup)
+      recoveryStoreRef.current = latest
+      setRecoveryStore(latest)
+      setRecoveryLocalError(!recoveryStorageUsage().available)
+      if (!latest.copies.length && workoutDataLoadedSafely() && hasMeaningfulLocalData(committedRef.current, buildInitialData())) {
+        void storeRecoveryCopy('automatic', committedRef.current)
+      }
+    })
+    return () => { active = false }
   }, [])
 
   useEffect(() => {
@@ -1492,14 +1557,28 @@ function App() {
     }
     let active = true
     const updateCloudUser = (user: { id: string; email?: string | null } | undefined) => {
-      setCloudUser(user ? { id: user.id, email: user.email ?? 'Unknown email' } : null)
+      if (!active) return
+      if (cloudUserRef.current?.id !== user?.id) {
+        accountGeneration.current++
+        syncReadyRef.current = false
+        syncedVersion.current = null
+        repairVersion.current = null
+        choiceRef.current = null
+        setSyncConflict(null)
+        setRecoveryDialog(null)
+        setAccountRepair(null)
+        const last = user ? Number(getStored(LAST_SYNCED_KEY + ':' + user.id)) : 0
+        setLastSyncedAt(last > 0 ? last : null)
+      }
+      cloudUserRef.current = user ? { id: user.id, email: user.email ?? 'Unknown email' } : null
+      setCloudUser(cloudUserRef.current)
     }
 
     supabase.auth.getSession().then(({ data: sessionData }) => {
       if (active) {
         updateCloudUser(sessionData.session?.user)
       }
-    })
+    }).catch(error => { if (active) setCloudActionError(errorMessage(error)) })
     const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
       updateCloudUser(session?.user)
       // Arriving via a password-reset email link: Supabase signs the user in with a recovery
@@ -1515,140 +1594,145 @@ function App() {
   }, [])
 
   const cloudUserId = cloudUser?.id
+  const repairVersion = useRef<{ user: string; original: CloudState } | null>(null)
   useEffect(() => {
-    syncReadyRef.current = false
-    if (syncTimer.current !== null) {
-      window.clearTimeout(syncTimer.current)
-      syncTimer.current = null
-    }
-
+    if (syncTimer.current !== null) window.clearTimeout(syncTimer.current)
     if (!cloudUserId || !supabase) {
+      syncReadyRef.current = false
       setSyncStatus('idle')
+      setRecoverySyncStatus('device-only')
+      setRecoveryError('')
       setSyncError('')
       setSyncConflict(null)
       return
     }
-
     let cancelled = false
-    setSyncStatus('checking')
-    setSyncError('')
-    setSyncConflict(null)
-
-    const syncOnSignIn = async () => {
+    const generation = accountGeneration.current
+    const active = () => !cancelled && cloudUserRef.current?.id === cloudUserId && generation === accountGeneration.current
+    const choice = choiceRef.current
+    choiceRef.current = null
+    const reconcile = async () => {
+      setSyncStatus('checking')
+      setSyncError('')
       try {
-        if (!workoutDataLoadedSafely()) throw new Error('Workout storage is unavailable. Reopen the app. Account data was not changed.')
-        const remote = await loadCloudState(cloudUserId)
-        if (cancelled) {
-          return
-        }
-
-        const remoteUpdatedAt = remote ? parseCloudTimestamp(remote.updatedAt) : null
-        if (remote && remoteUpdatedAt === null) {
-          throw new Error('Cloud data has an invalid timestamp. Local data was not changed.')
-        }
-
-        // First sign-in to an account that already holds data, while this device has its own
-        // unsynced changes (it was never synced with this account): don't silently overwrite either
-        // side — let the user choose. Continuations (this device already synced this account) and
-        // non-meaningful local data fall through to the normal last-write-wins below.
-        const syncedAccount = getStored(SYNCED_ACCOUNT_KEY)
-        const localMeaningful = hasMeaningfulLocalData(dataRef.current, buildInitialData())
-        if (remote && remoteUpdatedAt !== null && localMeaningful && syncedAccount !== cloudUserId) {
-          if (!isValidBackup(remote.data)) {
-            throw new Error('Cloud data is invalid. Local data was not changed.')
+        for (let retry = 0; retry < 3 && active(); retry++) {
+          await waitForWorkoutWrites()
+          if (!active()) return
+          if (!workoutDataLoadedSafely() || staleWorkoutTab() || unsaved.current) {
+            throw new Error('Device data needs attention. Account data was not changed.')
           }
-          setSyncConflict({ remote, remoteUpdatedAt })
-          setSyncStatus('conflict')
-          manualSyncPendingRef.current = false
-          return
-        }
-
-        const localUpdatedAt = localUpdatedAtRef.current
-        const syncDirection = chooseSyncDirection(remoteUpdatedAt, localUpdatedAt)
-        if (remote && remoteUpdatedAt !== null && syncDirection === 'pull') {
-          if (!isValidBackup(remote.data)) {
-            throw new Error('Cloud data is invalid. Local data was not changed.')
+          if (draftRef.current || commitLock.current || confirmBusyRef.current) {
+            setSyncStatus('idle')
+            return
           }
-
-          if (hasMeaningfulLocalData(dataRef.current, buildInitialData())) {
-            if (!await preserveCloudReplacement(dataRef.current)) {
+          const base = committedRef.current
+          const localUpdatedAt = localUpdatedAtRef.current
+          const unchanged = () => active() && !staleWorkoutTab() && !unsaved.current && !draftRef.current &&
+            committedRef.current === base && localUpdatedAtRef.current === localUpdatedAt
+          const remote = await loadCloudState(cloudUserId)
+          if (!unchanged()) continue
+          const remoteTime = remote ? parseCloudTimestamp(remote.updatedAt) : null
+          if (remote && remoteTime === null) throw new Error('Account date is invalid. No changes were made.')
+          const knownUser = workoutOwner() === cloudUserId ||
+            (workoutOwner() === undefined && getStored(SYNCED_ACCOUNT_KEY) === cloudUserId)
+          const localMeaningful = hasMeaningfulLocalData(base, buildInitialData())
+          const repair = repairVersion.current
+          const repairing = remote && repair?.user === cloudUserId && repair.original.updatedAt === remote.updatedAt &&
+            JSON.stringify(repair.original.data) === JSON.stringify(remote.data)
+          const incoming = remote && isValidBackup(remote.data) ? normalizeData(remote.data) : null
+          if (remote && !repairing && (!incoming || !isValidBackup(incoming))) {
+            syncReadyRef.current = false
+            setAccountRepair(remote)
+            throw new Error('The account copy is damaged. Your phone is safe. Save the original before repairing it.')
+          }
+          const keep = choice && choice.conflict.local === base && choice.conflict.userId === cloudUserId && remote &&
+            choice.conflict.remote.updatedAt === remote.updatedAt &&
+            canonicalRecoveryJson(choice.conflict.remote.data) === canonicalRecoveryJson(remote.data) ? choice.keep : undefined
+          const direction = chooseSyncDirection(remoteTime, localUpdatedAt)
+          const openWorkout = Object.keys(base.currentSessionByWorkout).length > 0
+          const same = incoming && sameWorkouts(base, incoming)
+          if (!repairing && remote && remoteTime !== null && !keep && !same &&
+              ((!knownUser && localMeaningful) || (direction === 'none' && (knownUser || localMeaningful)) ||
+                (direction === 'pull' && openWorkout) || choice)) {
+            syncReadyRef.current = false
+            setSyncConflict({ remote, remoteUpdatedAt: remoteTime, local: base, userId: cloudUserId })
+            setSyncStatus('conflict')
+            manualSyncPendingRef.current = false
+            return
+          }
+          setSyncConflict(null)
+          const pull = !repairing && incoming && (keep === 'account' || (!keep &&
+            ((!knownUser && !localMeaningful) || direction === 'pull')))
+          let version = remote?.updatedAt ?? null
+          if (pull && remoteTime !== null) {
+            if (!same && localMeaningful && !await preserveCloudReplacement(base)) {
               throw new Error('Recovery copy could not be saved. Device data was not changed.')
             }
+            if (!unchanged()) continue
+            const latest = await loadCloudState(cloudUserId)
+            if (!unchanged() || !latest || latest.updatedAt !== version ||
+                canonicalRecoveryJson(latest.data) !== canonicalRecoveryJson(remote?.data)) continue
+            if (!await commitReplacement(same ? base : incoming, remoteTime, unchanged)) {
+              if (!unchanged()) continue
+              throw new Error('Could not save account data to this phone. Retry sync.')
+            }
+            if (!active()) return
+            if (!same) {
+              setConfirmDialog(null)
+              setWeightDialog(null)
+              setPreviousDialog(null)
+              setHistoryOptionsSessionId(null)
+              setDurationDialog(null)
+              setProgramDialog(null)
+              setWorkoutNameDialog(null)
+              setWorkoutSummaryDialog(null)
+            }
+            if (!same && ['session', 'program'].includes(screenRef.current.name)) {
+              setScreenState({ name: 'main' })
+              setScreenStack([])
+            }
+          } else if (repairing || keep === 'device' || direction === 'push') {
+            if (incoming && !same && !repairing && syncedVersion.current !== version && !await preserveCloudReplacement(incoming, true)) {
+              throw new Error('Recovery copy could not be saved. Account data was not changed.')
+            }
+            if (!unchanged()) continue
+            const pushedAt = keep === 'device' || repairing
+              ? nextLocalTimestamp(Math.max(localUpdatedAt, remoteTime ?? 0), Date.now())
+              : localUpdatedAt || Date.now()
+            try { await saveCloudState(cloudUserId, base, pushedAt, version) }
+            catch (error) {
+              if (error instanceof CloudWriteConflictError) continue
+              throw error
+            }
+            if (!unchanged()) continue
+            version = new Date(pushedAt).toISOString()
+            if (pushedAt !== localUpdatedAt || (workoutOwner() !== undefined && workoutOwner() !== cloudUserId)) {
+              if (!await commitReplacement(base, pushedAt, unchanged)) throw new Error('Retry sync to save the new date on this phone.')
+            }
           }
-          if (cancelled) return
-
-          applyingRemoteTimestampRef.current = remoteUpdatedAt
-          localUpdatedAtRef.current = remoteUpdatedAt
-          setStored(LOCAL_UPDATED_KEY, String(remoteUpdatedAt))
+          if (!active()) return
+          repairVersion.current = null
+          setAccountRepair(null)
+          syncedVersion.current = version
           setStored(SYNCED_ACCOUNT_KEY, cloudUserId)
           syncReadyRef.current = true
-          setData(normalizeData(remote.data))
           setSyncStatus('synced')
           markSynced()
           finishManualSync(true)
+          queueRecoverySyncRef.current()
           return
         }
-
-        if (syncDirection === 'none') {
-          setStored(SYNCED_ACCOUNT_KEY, cloudUserId)
-          syncReadyRef.current = true
-          setSyncStatus('synced')
-          markSynced()
-          finishManualSync(true)
-          return
-        }
-
-        // Preserve the timestamp of the actual local edit. Bumping it merely because the app
-        // checked the cloud makes two idle devices repeatedly overwrite identical data.
-        const pushedAt = localUpdatedAt > 0 ? localUpdatedAt : Date.now()
-        localUpdatedAtRef.current = pushedAt
-        setStored(LOCAL_UPDATED_KEY, String(pushedAt))
-        if (remote && isValidBackup(remote.data)) {
-          if (!await preserveCloudReplacement(normalizeData(remote.data))) {
-            throw new Error('Recovery copy could not be saved. Account data was not changed.')
-          }
-        }
-        if (cancelled) return
-        await saveCloudState(cloudUserId, dataRef.current, pushedAt)
-        if (cancelled) {
-          return
-        }
-
-        setStored(SYNCED_ACCOUNT_KEY, cloudUserId)
-        syncReadyRef.current = true
-        markSynced()
-        finishManualSync(true)
-        if (localUpdatedAtRef.current > pushedAt) {
-          queueCloudPushRef.current()
-        } else {
-          setSyncStatus('synced')
-        }
+        if (active() && !draftRef.current) throw new CloudWriteConflictError()
       } catch (error) {
-        if (!cancelled) {
-          setSyncStatus('error')
-          setSyncError(errorMessage(error))
-          finishManualSync(false)
-        }
+        if (!active()) return
+        repairVersion.current = null
+        setSyncStatus('error')
+        setSyncError(errorMessage(error))
+        finishManualSync(false)
       }
     }
-
-    void syncOnSignIn()
-    return () => {
-      cancelled = true
-    }
-  }, [cloudUserId, syncAttempt])
-
-  useEffect(() => {
-    if (!cloudUserId || !supabase) {
-      if (recoverySyncTimer.current !== null) {
-        window.clearTimeout(recoverySyncTimer.current)
-        recoverySyncTimer.current = null
-      }
-      setRecoverySyncStatus('device-only')
-      setRecoveryError('')
-      return
-    }
-    queueRecoverySyncRef.current()
+    void reconcile()
+    return () => { cancelled = true }
   }, [cloudUserId, syncAttempt])
 
   useEffect(() => {
@@ -1683,6 +1767,8 @@ function App() {
     }
   }, [])
 
+  const dismissDialogs = useEffectEvent(() => closeAllDialogs())
+  const backBlocked = useEffectEvent(() => authDialog?.busy || passwordDialog?.busy || cloudActionBusy)
   useEffect(() => {
     window.history.replaceState({ fitnessHub: true }, '')
 
@@ -1694,11 +1780,15 @@ function App() {
         return
       }
 
+      if (confirmBusyRef.current || commitLock.current || backBlocked()) {
+        window.history.pushState({ fitnessHub: true, overlay: true }, '')
+        return
+      }
       // A back layer (open dialog, then edit mode) is dismissed before the screen changes.
       if (overlayBuffersRef.current > 0) {
         closingOverlayViaPopstateRef.current = true
         if (dialogOpenRef.current) {
-          closeAllDialogs()
+          dismissDialogs()
         } else if (editModeRef.current) {
           // Leaving edit mode via the cross / back gesture. If changes were made, keep edit mode open
           // (restore the consumed history entry) and show a styled confirm on top; otherwise exit.
@@ -1711,27 +1801,13 @@ function App() {
               confirmLabel: 'Discard',
               danger: true,
               onConfirm: () => {
-                if (editSnapshotRef.current) {
-                  const snapshot = editSnapshotRef.current
-                  setData((current) => ({
-                    ...current,
-                    templates: snapshot.templates,
-                    sessions: snapshot.sessions,
-                    variantPrefs: snapshot.variantPrefs,
-                    baselineResults: snapshot.baselineResults,
-                  }))
-                }
-                setEditMode(false)
-                setEditingProgramWorkoutId(null)
-                editSnapshotRef.current = null
+                discardDraft()
                 setConfirmDialog(null)
               },
             })
             return
           }
-          setEditMode(false)
-          setEditingProgramWorkoutId(null)
-          editSnapshotRef.current = null
+          discardDraft()
         }
         return
       }
@@ -1822,6 +1898,7 @@ function App() {
         setRestEndsAt(null)
         setRestSeconds(data.restSeconds)
         removeStored(REST_TIMER_KEY)
+        setRestNotificationMessage('')
         triggerRestDone()
         return
       }
@@ -1886,8 +1963,8 @@ function App() {
       // already on screen (block:'nearest'). 'center' moved the view on every tap — even when the
       // item was visible — and fought the growing card, which read as jitter on a near-fitting list.
       const id = window.setTimeout(() => {
-        document.getElementById(`exercise-${expanded}`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-      }, 210)
+        document.getElementById(`exercise-${expanded}`)?.scrollIntoView({ behavior: scrollBehavior(), block: 'nearest' })
+      }, scrollBehavior() === 'instant' ? 0 : 210)
       return () => window.clearTimeout(id)
     }
   }, [data.expandedBySession, screen])
@@ -2073,6 +2150,11 @@ function App() {
         { length: nextDays - program.workoutIds.length },
         (_, offset) => createBlankWorkout(program.workoutIds.length + offset, data.restSeconds, createId),
       )
+      const names = new Set(activeNames(program, data.templates))
+      for (const workout of added) {
+        for (let n = 0; names.has(workout.name.toLowerCase()); n++) workout.name = 'Workout ' + String.fromCharCode(65 + n)
+        names.add(workout.name.toLowerCase())
+      }
       setData((current) => {
         const defaults = addTemplateDefaults(current, added)
         return {
@@ -2097,8 +2179,11 @@ function App() {
       confirmLabel: 'Change days',
       warning: true,
       onConfirm: async () => {
-        if (await storeRecoveryCopy('before-program-change') === 'error') return false
-        setData((current) => {
+        if (await storeRecoveryCopy('before-program-change') === 'error') {
+          setConfirmDialog(c => c && { ...c, message: 'Safety copy failed. Nothing changed. Free some space and retry.' })
+          return false
+        }
+        const update = (current: AppData) => {
           const removedTemplates = current.templates.filter((template) => removedIds.has(template.id))
           const defaults = removeTemplateDefaults(current, removedTemplates)
           return {
@@ -2114,7 +2199,8 @@ function App() {
             ),
             ...defaults,
           }
-        })
+        }
+        if (!await commitReplacement(update(committedRef.current))) return false
         setConfirmDialog(null)
       },
     })
@@ -2137,9 +2223,12 @@ function App() {
       confirmLabel: 'Delete',
       danger: true,
       onConfirm: async () => {
-        if (await storeRecoveryCopy('before-program-change') === 'error') return false
+        if (await storeRecoveryCopy('before-program-change') === 'error') {
+          setConfirmDialog(c => c && { ...c, message: 'Safety copy failed. Nothing changed. Free some space and retry.' })
+          return false
+        }
         const removedIds = new Set(program.workoutIds)
-        setData((current) => {
+        const update = (current: AppData) => {
           const remainingPrograms = current.programs.filter((candidate) => candidate.id !== program.id)
           const removedTemplates = current.templates.filter((template) => removedIds.has(template.id))
           const defaults = removeTemplateDefaults(current, removedTemplates)
@@ -2154,7 +2243,8 @@ function App() {
             ),
             ...defaults,
           }
-        })
+        }
+        if (!await commitReplacement(update(committedRef.current))) return false
         setConfirmDialog(null)
         setScreenStack((current) => current.slice(0, -1))
         setScreenState({ name: 'programs' })
@@ -2162,41 +2252,69 @@ function App() {
     })
   }
 
-  const openProgramWorkoutEditor = (workout: WorkoutTemplate) => {
-    if (programsLocked) return
-    editSnapshotRef.current = {
-      templates: data.templates,
-      sessions: data.sessions,
-      variantPrefs: data.variantPrefs,
-      baselineResults: data.baselineResults,
-    }
+  const discardDraft = () => {
+    draftRef.current = null
+    editSnapshotRef.current = null
+    invalidWeights.current.clear()
+    setEditError('')
+    setDraft(null)
     setEditDirty(false)
-    setEditingProgramWorkoutId(workout.id)
-    setPlannerExpandedId(workout.groups[0]?.id ?? '')
+    setEditMode(false)
+    setEditingProgramWorkoutId(null)
+    if (cloudUserRef.current) setSyncAttempt(n => n + 1)
+  }
+
+  const beginDraft = () => {
+    if (commitLock.current) return
+    const base = committedRef.current
+    editSnapshotRef.current = base
+    draftRef.current = base
+    setDraft(base)
+    setEditError('')
+    setEditDirty(false)
     setEditMode(true)
   }
 
+  const openProgramWorkoutEditor = (workout: WorkoutTemplate) => {
+    if (programsLocked) return
+    beginDraft()
+    setEditingProgramWorkoutId(workout.id)
+    setPlannerExpandedId(workout.groups[0]?.id ?? '')
+  }
+
+  const weightValidity = (id: string, valid: boolean) => {
+    if (valid) invalidWeights.current.delete(id)
+    else invalidWeights.current.add(id)
+    setEditError(invalidWeights.current.size ? 'Enter a valid weight of 0 kg or more.' : '')
+  }
+
   const saveProgramWorkoutEditor = async () => {
-    if (editDirty) {
-      const snapshot = editSnapshotRef.current
-      if (snapshot) {
-        const recoveryResult = await storeRecoveryCopy('before-workout-edit', {
-          ...dataRef.current,
-          templates: snapshot.templates,
-          sessions: snapshot.sessions,
-          variantPrefs: snapshot.variantPrefs,
-          baselineResults: snapshot.baselineResults,
-        })
-        if (recoveryResult === 'error') {
-          void haptics.reject()
-          return
-        }
+    const base = editSnapshotRef.current
+    const currentDraft = draftRef.current
+    if (!base || !currentDraft || confirmBusyRef.current) return
+    if (invalidWeights.current.size) { void haptics.reject(); return }
+    if (!editDirtyRef.current && !isMeaningfulChange(base, currentDraft)) { discardDraft(); return }
+    confirmBusyRef.current = true
+    setEditingBusy(true)
+    try {
+      const current = () => committedRef.current === base && currentDraft === draftRef.current && !staleWorkoutTab()
+      if (!current()) { setEditError('This workout changed elsewhere. Export your edits and reopen it.'); return }
+      const next = screen.name === 'session'
+        ? transitionSession(currentDraft, screen.sessionId) : currentDraft
+      if (!isValidBackup(next)) { setEditError('Check exercise names, weights and visible exercises.'); return }
+      if (await storeRecoveryCopy('before-workout-edit', base) === 'error') {
+        setEditError('Could not save a safety copy. Free some space and try again.')
+        void haptics.reject()
+        return
       }
+      if (!current() || !await commitReplacement(next, undefined, current)) {
+        if (!current()) setEditError('The workout changed. Check the latest edits and retry.')
+        void haptics.reject()
+        return
+      }
+      discardDraft()
       void haptics.confirm()
-    }
-    setEditMode(false)
-    setEditingProgramWorkoutId(null)
-    editSnapshotRef.current = null
+    } finally { setEditingBusy(false); confirmBusyRef.current = false }
   }
 
   const addProgramExercise = (workoutId: WorkoutId) => {
@@ -2239,58 +2357,15 @@ function App() {
   const cancelSyncConflict = async () => {
     manualSyncPendingRef.current = false
     setSyncConflict(null)
-    setSyncStatus('idle')
-    setSyncError('')
-    if (supabase) {
-      await supabase.auth.signOut().catch(() => undefined)
-    }
-    setCloudUser(null)
+    await signOut(false)
   }
 
-  const resolveSyncConflict = async (keep: 'account' | 'device') => {
-    const conflict = syncConflict
-    const userId = cloudUserId
-    if (!conflict || !userId) {
-      return
-    }
+  const resolveSyncConflict = (keep: 'account' | 'device') => {
+    if (!syncConflict || syncConflict.userId !== cloudUserRef.current?.id) return
+    choiceRef.current = { conflict: syncConflict, keep }
+    manualSyncPendingRef.current = true
     setSyncConflict(null)
-    setSyncStatus('checking')
-    setSyncError('')
-    try {
-      if (keep === 'account') {
-        if (hasMeaningfulLocalData(dataRef.current, buildInitialData())) {
-          if (!await preserveCloudReplacement(dataRef.current)) {
-            throw new Error('Recovery copy could not be saved. Device data was not changed.')
-          }
-        }
-        applyingRemoteTimestampRef.current = conflict.remoteUpdatedAt
-        localUpdatedAtRef.current = conflict.remoteUpdatedAt
-        setStored(LOCAL_UPDATED_KEY, String(conflict.remoteUpdatedAt))
-        syncReadyRef.current = true
-        setStored(SYNCED_ACCOUNT_KEY, userId)
-        setData(normalizeData(conflict.remote.data))
-        setSyncStatus('synced')
-        markSynced()
-        void haptics.confirm()
-      } else {
-        if (!await preserveCloudReplacement(normalizeData(conflict.remote.data))) {
-          throw new Error('Recovery copy could not be saved. Account data was not changed.')
-        }
-        const pushedAt = Math.max(localUpdatedAtRef.current, Date.now())
-        localUpdatedAtRef.current = pushedAt
-        setStored(LOCAL_UPDATED_KEY, String(pushedAt))
-        await saveCloudState(userId, dataRef.current, pushedAt)
-        syncReadyRef.current = true
-        setStored(SYNCED_ACCOUNT_KEY, userId)
-        setSyncStatus('synced')
-        markSynced()
-        void haptics.confirm()
-      }
-    } catch (error) {
-      setSyncStatus('error')
-      setSyncError(errorMessage(error))
-      void haptics.reject()
-    }
+    setSyncAttempt(n => n + 1)
   }
 
   const navigate = (nextScreen: Screen) => {
@@ -2315,6 +2390,7 @@ function App() {
     setWeightDialog(null)
     setPreviousDialog(null)
     setLinkDialog(null)
+    authGeneration.current++
     setAuthDialog(null)
     setPasswordDialog(null)
     setAccountDialogOpen(false)
@@ -2328,15 +2404,7 @@ function App() {
     setProgramDialog(null)
     setWorkoutNameDialog(null)
     setProgressPicker(null)
-    if (syncConflictRef.current) {
-      setSyncConflict(null)
-      setSyncStatus('idle')
-      setSyncError('')
-      if (supabase) {
-        void supabase.auth.signOut().catch(() => undefined)
-      }
-      setCloudUser(null)
-    }
+    if (syncConflictRef.current) void cancelSyncConflict()
   }
 
   const scrollToSession = (sessionId: string) => {
@@ -2344,7 +2412,7 @@ function App() {
     setHistoryVisibleCount((current) => Math.max(current, historyCountForIndex(index, sortedSessions.length)))
     window.setTimeout(() => {
       const card = document.getElementById(`hist-${sessionId}`)
-      card?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      card?.scrollIntoView({ behavior: scrollBehavior(), block: 'center' })
       setHighlightSession(sessionId)
       window.setTimeout(() => {
         setHighlightSession((current) => (current === sessionId ? null : current))
@@ -2400,7 +2468,8 @@ function App() {
   const startRestAlarm = (endsAt: number) => {
     const actionId = ++restAlarmActionRef.current
     setRestNotificationMessage('')
-    void enqueueRestAlarm(() => scheduleRestNotification(endsAt)).then((result) => {
+    const current = () => actionId === restAlarmActionRef.current && restEndsAtRef.current === endsAt
+    void enqueueRestAlarm(() => scheduleRestNotification(endsAt, current)).then((result) => {
       if (actionId !== restAlarmActionRef.current) {
         return
       }
@@ -2408,6 +2477,8 @@ function App() {
         setRestNotificationMessage(
           'Update the Android app for locked-screen rest alerts. The timer still works.',
         )
+      } else if (result.status === 'limited') {
+        setRestNotificationMessage(result.detail ?? '')
       } else if (result.status === 'failed') {
         if (result.detail) {
           console.warn('Rest alarm failed:', result.detail)
@@ -2432,7 +2503,7 @@ function App() {
     setRestEndsAt(endsAt)
     setRestSeconds(restSecondsRemaining(endsAt, Date.now()))
     setRestDuration(duration)
-    if (!setStored(REST_TIMER_KEY, JSON.stringify({ endsAt, duration }))) {
+    if (!setStored(REST_TIMER_KEY, JSON.stringify({ endsAt, duration, sessionId: restOwner.current }))) {
       setStorageError(true)
     }
     void haptics.selection()
@@ -2857,10 +2928,7 @@ function App() {
   }
 
   const submitAuth = async () => {
-    if (!authDialog || !supabase) {
-      return
-    }
-
+    if (!authDialog || authDialog.busy || !supabase) return
     const email = authDialog.email.trim()
     const password = authDialog.password
     if (!email || !password) {
@@ -2868,35 +2936,21 @@ function App() {
       void haptics.reject()
       return
     }
-
+    const generation = ++authGeneration.current
     setAuthDialog({ ...authDialog, busy: true, error: '', note: '' })
-
-    if (authDialog.mode === 'in') {
-      const { error } = await supabase.auth.signInWithPassword({ email, password })
-      if (error) {
-        setAuthDialog((current) => (current ? { ...current, busy: false, error: error.message } : current))
-        void haptics.reject()
-      } else {
-        setAuthDialog(null)
-        void haptics.confirm()
-      }
-      return
-    }
-
-    const { data: signUpData, error } = await supabase.auth.signUp({ email, password })
-    if (error) {
-      setAuthDialog((current) => (current ? { ...current, busy: false, error: error.message } : current))
+    try {
+      const result = authDialog.mode === 'in'
+        ? await supabase.auth.signInWithPassword({ email, password })
+        : await supabase.auth.signUp({ email, password })
+      if (generation !== authGeneration.current) return
+      if (result.error) throw result.error
+      if (result.data.session) setAuthDialog(null)
+      else setAuthDialog({ ...authDialog, mode: 'in', password: '', busy: false, error: '', note: 'Check your email to confirm the account, then sign in.' })
+      void haptics.confirm()
+    } catch (error) {
+      if (generation !== authGeneration.current) return
+      setAuthDialog(current => current && { ...current, busy: false, error: errorMessage(error) })
       void haptics.reject()
-    } else if (signUpData.session) {
-      setAuthDialog(null)
-      void haptics.confirm()
-    } else {
-      setAuthDialog((current) =>
-        current
-          ? { ...current, mode: 'in', password: '', busy: false, error: '', note: 'Check your email to confirm the account, then sign in.' }
-          : current,
-      )
-      void haptics.confirm()
     }
   }
 
@@ -2915,7 +2969,9 @@ function App() {
     }
 
     setAuthDialog({ ...authDialog, busy: true, error: '', note: '' })
-    const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: PUBLIC_APP_URL })
+    const generation = ++authGeneration.current
+    const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: PUBLIC_APP_URL }).catch(error => ({ error: { message: errorMessage(error) } }))
+    if (generation !== authGeneration.current) return
     if (error) {
       setAuthDialog((current) => (current ? { ...current, busy: false, error: error.message } : current))
       void haptics.reject()
@@ -2941,7 +2997,9 @@ function App() {
     }
 
     setPasswordDialog({ ...passwordDialog, busy: true, error: '' })
-    const { error } = await supabase.auth.updateUser({ password: passwordDialog.value })
+    const generation = ++authGeneration.current
+    const { error } = await supabase.auth.updateUser({ password: passwordDialog.value }).catch(error => ({ error: { message: errorMessage(error) } }))
+    if (generation !== authGeneration.current) return
     if (error) {
       setPasswordDialog((current) => (current ? { ...current, busy: false, error: error.message } : current))
       void haptics.reject()
@@ -2957,31 +3015,29 @@ function App() {
     setSyncAttempt((current) => current + 1)
   }
 
-  const signOut = async () => {
-    if (!supabase || cloudActionBusy) {
-      return
-    }
-
+  const signOut = async (feedback = true) => {
+    if (!supabase || cloudActionBusy) return
     setCloudActionBusy(true)
     setCloudActionError('')
-    const { error } = await supabase.auth.signOut()
-    if (error) {
-      setCloudActionBusy(false)
-      setCloudActionError(`Sign out failed. ${error.message}`)
+    accountGeneration.current++
+    syncReadyRef.current = false
+    const prior = cloudUserRef.current
+    try {
+      const { error } = await supabase.auth.signOut({ scope: 'local' })
+      if (error) throw error
+      removeStored(SYNCED_ACCOUNT_KEY)
+      if (prior) removeStored(LAST_SYNCED_KEY + ':' + prior.id)
+      setLastSyncedAt(null)
+      manualSyncPendingRef.current = false
+      cloudUserRef.current = null
+      setCloudUser(null)
+      setAccountDialogOpen(false)
+      if (feedback) void haptics.confirm()
+    } catch (error) {
+      setCloudActionError('Sign out failed. ' + errorMessage(error))
+      setAccountDialogOpen(true)
       void haptics.reject()
-      return
-    }
-
-    // Forget which account this device last synced with, so signing back in (even to the same
-    // account) re-shows the "choose which data to keep" prompt. This lets the user work locally after
-    // logging out and consciously decide, on re-login, whether to keep those local changes or the
-    // account's data — instead of silently last-write-wins overwriting one of them.
-    setStored(SYNCED_ACCOUNT_KEY, '')
-    manualSyncPendingRef.current = false
-    setCloudActionBusy(false)
-    setCloudUser(null)
-    setAccountDialogOpen(false)
-    void haptics.confirm()
+    } finally { setCloudActionBusy(false) }
   }
 
   const recoveryCountLabel = (() => {
@@ -2991,7 +3047,7 @@ function App() {
     if (!cloudUser) return `${copies} on this device`
     if (recoverySyncStatus === 'syncing') return `${copies} · Syncing…`
     if (recoverySyncStatus === 'error') return `${copies} · Cloud sync paused`
-    if (recoverySyncStatus === 'synced') return `${copies} · Cloud synced`
+    if (recoverySyncStatus === 'synced') return copies + (recoveryStore.copies.some(c => !c.owner) ? ' · Includes device-only copies' : ' · Cloud synced')
     return `${copies} on this device`
   })()
 
@@ -2999,7 +3055,7 @@ function App() {
     <>
       <main className="ws-screen editing program-workout-editor">
         <header className="ws-header">
-          <button className="ws-back" type="button" aria-label="Discard changes" onClick={() => window.history.back()}>
+          <button className="ws-back" type="button" disabled={editingBusy} aria-label="Discard changes" onClick={() => window.history.back()}>
             <Icon name="close" />
           </button>
           <div className="ws-head-title">
@@ -3007,14 +3063,15 @@ function App() {
             <span>{program.name}</span>
           </div>
           <div className="ws-head-actions">
-            <button className="ws-back ws-edit-toggle saving" type="button" aria-label="Save changes" onClick={saveProgramWorkoutEditor}>
+            <button className="ws-back ws-edit-toggle saving" type="button" disabled={editingBusy} aria-label="Save changes" onClick={saveProgramWorkoutEditor}>
               <Icon name="check" />
             </button>
           </div>
         </header>
 
         <section className="ws-list" aria-label={`${workout.name} exercises`}>
-          <Suspense fallback={<p className="ws-editor-loading" role="status">Loading editor…</p>}>
+          {editError && <p className="auth-error" role="alert">{editError}</p>}
+          <ErrorBoundary fallback={<p role="alert">Editor unavailable. Go back to your workout and try again when online.</p>}>
             <WorkoutEditorList
               Icon={Icon}
               onReorder={(activeId, overId) => reorderGroups(workout.id, activeId, overId)}
@@ -3024,7 +3081,8 @@ function App() {
                   : undefined
                 return {
                   id: group.id,
-                  variant: soleVariant(group),
+                  variant: { ...soleVariant(group), weight: nextWeightFor(data, workout.id, soleVariant(group)) },
+                  onWeightValidity: (valid: boolean) => weightValidity(group.id, valid),
                   restSeconds: group.restSeconds,
                   hidden: Boolean(group.hidden),
                   linkedPartnerName: partner ? soleVariant(partner).name : undefined,
@@ -3037,7 +3095,7 @@ function App() {
                   onToggle: () => setPlannerExpandedId((current) => current === group.id ? '' : group.id),
                   onVariant: (patch: Partial<ExerciseVariant>) => {
                     setEditDirty(true)
-                    updateTemplateVariant(group.activeVariantId, patch)
+                    updateTemplateVariant(group.activeVariantId, patch.weight === undefined ? patch : { ...patch, plannedWeight: patch.weight })
                   },
                   onRest: (value: number) => editGroupRest(group.id, value),
                   onRemove: () => {
@@ -3050,7 +3108,7 @@ function App() {
                 }
               })}
             />
-          </Suspense>
+          </ErrorBoundary>
           <button className="ws-add" type="button" onClick={() => addProgramExercise(workout.id)}>
             <Icon name="plus" size={18} />
             Add exercise
@@ -3287,7 +3345,8 @@ function App() {
           setRecoveryDialog({ mode: 'details', id: copy.id })
           return false
         }
-        setData(normalizeData(copy.data))
+        if (!await commitReplacement(normalizeData(copy.data), undefined, undefined, true)) return false
+        stopRestTimer()
         setRecoveryMessage('Recovery copy restored.')
         setConfirmDialog(null)
       },
@@ -3298,14 +3357,14 @@ function App() {
     setRecoveryDialog(null)
     setConfirmDialog({
       title: 'Delete recovery copy?',
-      message: cloudUser
+      message: cloudUser && copy.owner === cloudUser.id
         ? 'This removes it from this device and your account.'
         : 'This removes it from this device.',
       confirmLabel: 'Delete',
       danger: true,
       onCancel: () => setRecoveryDialog({ mode: 'details', id: copy.id }),
       onConfirm: async () => {
-        const deleted = await applyRecoveryStore((current) => deleteRecoverySnapshot(current, copy.id), true)
+        const deleted = await applyRecoveryStore((current) => deleteRecoverySnapshot(current, copy.id, cloudUser && copy.owner === cloudUser.id ? cloudUser.id : undefined), true)
         if (!deleted) {
           setRecoveryError('Recovery copy could not be deleted on this device.')
           setConfirmDialog(null)
@@ -3318,6 +3377,8 @@ function App() {
     })
   }
 
+  const nearBackupLimit = useMemo(() => screen.name === 'settings' &&
+    backupByteLength(JSON.stringify(committed)) >= MAX_BACKUP_BYTES * 0.9, [committed, screen.name])
   const renderSettings = () => (
     <Page title="Settings" onBack={() => goBack({ name: 'main' })}>
       <div className="set-list">
@@ -3343,7 +3404,7 @@ function App() {
                 ? 'Saving…'
                 : backupMessage?.target === 'export'
                   ? backupMessage.text
-                  : 'Save app data'}
+                  : nearBackupLimit ? 'Almost 10 MB. Export a copy now.' : 'Save app data'}
             </small>
           </span>
           <Icon name="download" />
@@ -3360,7 +3421,7 @@ function App() {
             <strong>Import backup</strong>
             <small className={backupMessage?.target === 'import' && backupMessage.error ? 'set-note-error' : undefined} role="status">
               {backupBusy === 'import'
-                ? 'Opening…'
+                ? 'Opening backup…'
                 : backupMessage?.target === 'import'
                   ? backupMessage.text
                   : 'Replace app data'}
@@ -3412,8 +3473,16 @@ function App() {
     restAlarmActionRef.current += 1
     removeStored(REST_TIMER_KEY)
     haptics.cancelTimerAlert()
-    void enqueueRestAlarm(cancelRestNotification)
+    // Do not wait behind an unanswered permission prompt to invalidate the request.
+    void cancelRestNotification()
   }
+
+  const stopOrphanTimer = useEffectEvent(() => stopRestTimer())
+  useEffect(() => {
+    if (restRunning && (!restOwner.current || !Object.values(committed.currentSessionByWorkout).includes(restOwner.current))) {
+      stopOrphanTimer()
+    }
+  }, [committed.currentSessionByWorkout, restRunning])
 
   const requestEndWorkoutEarly = (session: WorkoutSession) => {
     setConfirmDialog({
@@ -3424,14 +3493,14 @@ function App() {
       warning: true,
       onConfirm: async () => {
         const finishedAt = Date.now()
-        setData((current) => ({
+        const update = (current: AppData) => ({
           ...current,
           sessions: current.sessions.map((candidate) =>
             candidate.id === session.id
               ? {
                   ...candidate,
                   finishedAt,
-                  endedEarly: true,
+                  endedEarly: true as const,
                   workoutSnapshot: snapshotWorkoutForSession(getWorkout(candidate.workoutId), candidate),
                 }
               : candidate,
@@ -3442,7 +3511,8 @@ function App() {
                   Object.entries(current.currentSessionByWorkout).filter(([, value]) => value !== session.id),
                 ) as Partial<Record<WorkoutId, string>>
               : current.currentSessionByWorkout,
-        }))
+        })
+        if (!await commitReplacement(update(committedRef.current))) return false
         stopRestTimer()
         setConfirmDialog(null)
         setWorkoutSummaryDialog({ sessionId: session.id, kind: 'ended-early', finishedAt })
@@ -3497,38 +3567,8 @@ function App() {
               className={`ws-back ws-edit-toggle${editMode ? ' saving' : ''}`}
               type="button"
               aria-label={editMode ? 'Save changes' : 'Edit workout'}
-              onClick={async () => {
-                if (editMode) {
-                  if (editDirty) {
-                    const snapshot = editSnapshotRef.current
-                    if (snapshot) {
-                      const recoveryResult = await storeRecoveryCopy('before-workout-edit', {
-                        ...dataRef.current,
-                        templates: snapshot.templates,
-                        sessions: snapshot.sessions,
-                        variantPrefs: snapshot.variantPrefs,
-                        baselineResults: snapshot.baselineResults,
-                      })
-                      if (recoveryResult === 'error') {
-                        void haptics.reject()
-                        return
-                      }
-                    }
-                    void haptics.confirm()
-                  }
-                  setEditMode(false)
-                  editSnapshotRef.current = null
-                } else {
-                  editSnapshotRef.current = {
-                    templates: data.templates,
-                    sessions: data.sessions,
-                    variantPrefs: data.variantPrefs,
-                    baselineResults: data.baselineResults,
-                  }
-                  setEditDirty(false)
-                  setEditMode(true)
-                }
-              }}
+              disabled={editingBusy}
+              onClick={() => editMode ? void saveProgramWorkoutEditor() : beginDraft()}
             >
               <Icon name={editMode ? 'check' : 'edit'} />
             </button>
@@ -3542,9 +3582,10 @@ function App() {
           </div>
         </header>
 
+          {editMode && editError && <p className="auth-error" role="alert">{editError}</p>}
         <section className="ws-list" aria-label={`${workout.name} exercises`}>
           {editMode ? (
-            <Suspense fallback={<p className="ws-editor-loading" role="status">Loading editor…</p>}>
+            <ErrorBoundary fallback={<p role="alert">Editor unavailable. Go back to your workout and try again when online.</p>}>
               <WorkoutEditorList
                 Icon={Icon}
                 onReorder={(activeId, overId) => reorderGroups(workout.id, activeId, overId)}
@@ -3554,7 +3595,8 @@ function App() {
                     : undefined
                   return {
                     id: group.id,
-                    variant: soleVariant(group),
+                    variant: { ...soleVariant(group), weight: session.groupEntries[group.id]?.entries[group.activeVariantId]?.weight ?? soleVariant(group).weight },
+                    onWeightValidity: (valid: boolean) => weightValidity(group.id, valid),
                     restSeconds: group.restSeconds,
                     hidden: Boolean(group.hidden),
                     linkedPartnerName: partner ? soleVariant(partner).name : undefined,
@@ -3574,7 +3616,7 @@ function App() {
                   }
                 })}
               />
-            </Suspense>
+            </ErrorBoundary>
           ) : (
             slots.map(({ group, partner }, index) =>
               renderExerciseRow(workout, session, group, partner, expandedGroupId, index, readOnly),
@@ -3869,7 +3911,8 @@ function App() {
             setRestDuration(activeRest)
             setRestEndsAt(endsAt)
             setRestRunning(true)
-            if (!setStored(REST_TIMER_KEY, JSON.stringify({ endsAt, duration: activeRest }))) {
+            restOwner.current = screen.name === 'session' ? screen.sessionId : undefined
+            if (!setStored(REST_TIMER_KEY, JSON.stringify({ endsAt, duration: activeRest, sessionId: restOwner.current }))) {
               setStorageError(true)
             }
             void haptics.confirm()
@@ -3920,10 +3963,14 @@ function App() {
       openSession(currentWorkoutSession.workoutId, currentWorkoutSession.id)
       return
     }
+    if (commitLock.current) return
     const sessionId = createId()
     const session = createSession(workoutId, data, sessionId)
     setData((current) => ({
       ...current,
+      templates: current.templates.map(t => t.id !== workoutId ? t : { ...t, groups: t.groups.map(g => ({
+        ...g, variants: g.variants.map(({ plannedWeight: _planned, ...variant }) => variant),
+      })) }),
       sessions: [session, ...current.sessions],
       currentSessionByWorkout: {
         ...current.currentSessionByWorkout,
@@ -3947,10 +3994,11 @@ function App() {
 
     setConfirmDialog({
       title: 'Delete exercise?',
-      message: 'This removes it from the workout.',
+      message: 'This removes the exercise and its result from this workout. Earlier workouts stay unchanged.',
       confirmLabel: 'Delete',
       danger: true,
       onConfirm: () => {
+        weightValidity(groupId, true)
         setEditDirty(true)
         setData((current) => {
           const currentWorkout = current.templates.find((template) => template.id === workoutId)
@@ -3977,6 +4025,9 @@ function App() {
                   }
                 : template,
             ),
+            sessions: current.sessions.map(session => session.id === current.currentSessionByWorkout[workoutId]
+              ? { ...session, groupEntries: removeKey(session.groupEntries, groupId) }
+              : session),
             variantPrefs: removeKey(current.variantPrefs, groupId),
             baselineResults: nextBaselineResults,
             expandedBySession: Object.fromEntries(
@@ -4020,6 +4071,7 @@ function App() {
             }
           : template,
       ),
+      variantPrefs: { ...current.variantPrefs, [variantId]: variantId },
       baselineResults: { ...current.baselineResults, [variantId]: 'missing' },
       expandedBySession: { ...current.expandedBySession, [sessionId]: variantId },
     }))
@@ -4038,7 +4090,7 @@ function App() {
             : current)
           return false
         }
-        setData((current) => ({
+        const update = (current: AppData) => ({
           ...current,
           sessions: current.sessions.filter((session) => session.id !== sessionId),
           expandedBySession: removeKey(current.expandedBySession, sessionId),
@@ -4046,7 +4098,8 @@ function App() {
           currentSessionByWorkout: Object.fromEntries(
             Object.entries(current.currentSessionByWorkout).filter(([, value]) => value !== sessionId),
           ) as Partial<Record<WorkoutId, string>>,
-        }))
+        })
+        if (!await commitReplacement(update(committedRef.current))) return false
         setConfirmDialog(null)
       },
     })
@@ -4208,7 +4261,7 @@ function App() {
   // Swap which member of a linked pair is visible (used on the workout screen). Move the expanded
   // state to the newly-visible partner so the slot the user was on stays open.
   const swapLinked = (sessionId: string, workoutId: WorkoutId, currentId: string, partnerId: string) => {
-    setData((current) => ({
+    setData((current) => transitionSession({
       ...current,
       templates: current.templates.map((template) =>
         template.id === workoutId
@@ -4227,7 +4280,7 @@ function App() {
           : template,
       ),
       expandedBySession: { ...current.expandedBySession, [sessionId]: partnerId },
-    }))
+    }, sessionId))
     void haptics.selection()
   }
 
@@ -4236,7 +4289,7 @@ function App() {
   const adjustWeight = (sessionId: string, groupId: string, variantId: string, delta: number): boolean => {
     const session = dataRef.current.sessions.find((candidate) => candidate.id === sessionId)
     const currentWeight = session ? getEntry(session, groupId, variantId).weight : 0
-    if (roundWeight(Math.max(0, currentWeight + delta)) === currentWeight) {
+    if (parseWeight(Math.max(0, currentWeight + delta)) === null || roundWeight(Math.max(0, currentWeight + delta)) === currentWeight) {
       return false
     }
     updateExerciseEntry(sessionId, groupId, variantId, (entry) => ({
@@ -4253,7 +4306,7 @@ function App() {
     const session = dataRef.current.sessions.find((candidate) => candidate.id === sessionId)
     const current = session ? getEntry(session, groupId, variantId).increaseDelta : undefined
     const next = roundWeight(current === undefined ? (direction < 0 ? 0 : 1.25) : Math.max(0, current + direction * 1.25))
-    if (next === current) {
+    if (next === current || (direction > 0 && (next === 0 || (session && parseWeight(getEntry(session, groupId, variantId).weight + next) === null)))) {
       return false
     }
     updateExerciseEntry(sessionId, groupId, variantId, (entry) => ({ ...entry, increaseDelta: next }))
@@ -4263,6 +4316,12 @@ function App() {
   // Accept the increase: add the chosen amount on top of last session's carried weight and return the
   // card to its normal state. An unset amount counts as +0 (a deliberate "no change today").
   const acceptIncrease = (sessionId: string, groupId: string, variantId: string) => {
+    const source = dataRef.current.sessions.find(s => s.id === sessionId)
+    const value = source && getEntry(source, groupId, variantId)
+    if (!value || parseWeight(value.weight + (value.increaseDelta ?? 0)) === null) {
+      setWeightDialog({ sessionId, groupId, variantId, value: '', increase: true, perHand: !!value?.perHand, error: 'The total weight is too large.' })
+      return
+    }
     updateExerciseEntry(sessionId, groupId, variantId, (entry) => ({
       ...entry,
       weight: roundWeight(entry.weight + (entry.increaseDelta ?? 0)),
@@ -4300,55 +4359,13 @@ function App() {
       isSessionFinished(previewSession)
     const completionAt = existingSession?.finishedAt ?? Date.now()
 
-    setData((current) => {
-      let updatedSession: WorkoutSession | undefined
-      const sessions = current.sessions.map((session) => {
-        if (session.id !== sessionId) {
-          return session
-        }
-
-        const entry = getEntry(session, groupId, variantId)
-        const nextResult = toggleResult(entry.result, status)
-        const wasFinished = isSessionFinished(session)
-        updatedSession = updateSessionEntry(session, groupId, variantId, {
-          ...entry,
-          result: nextResult,
-        })
-        // Stamp the finish time when this result completes the session, so History can show how
-        // long the workout took. If an ended-early entry is later corrected to complete, preserve
-        // the original recorded duration and promote it from amber to green.
-        const nowFinished = isSessionFinished(updatedSession)
-        if (!wasFinished && nowFinished) {
-          updatedSession = {
-            ...updatedSession,
-            finishedAt: session.finishedAt ?? completionAt,
-            endedEarly: undefined,
-            workoutSnapshot: snapshotWorkoutForSession(getWorkout(session.workoutId), updatedSession),
-          }
-        } else if (wasFinished && !nowFinished) {
-          updatedSession = { ...updatedSession, finishedAt: undefined, endedEarly: undefined }
-        }
-        return updatedSession
-      })
-
-      const nextExpanded =
-        updatedSession && getEntry(updatedSession, groupId, variantId).result
-          ? getNextPendingGroupId(updatedSession, groupId) ?? groupId
-          : groupId
-
-      return {
-        ...current,
-        sessions,
-        expandedBySession: {
-          ...current.expandedBySession,
-          [sessionId]: nextExpanded,
-        },
-        currentSessionByWorkout: completedNow
-          ? Object.fromEntries(
-              Object.entries(current.currentSessionByWorkout).filter(([, value]) => value !== sessionId),
-            ) as Partial<Record<WorkoutId, string>>
-          : current.currentSessionByWorkout,
-      }
+    if (!previewSession) return
+    setData(current => {
+      const updated = transitionSession({
+        ...current, sessions: current.sessions.map(session => session.id === sessionId ? previewSession : session),
+      }, sessionId, completionAt)
+      const next = getEntry(previewSession, groupId, variantId).result ? getNextPendingGroupId(previewSession, groupId) ?? groupId : groupId
+      return { ...updated, expandedBySession: { ...current.expandedBySession, [sessionId]: next } }
     })
     if (completedNow) {
       stopRestTimer()
@@ -4389,8 +4406,8 @@ function App() {
       return
     }
 
-    const parsed = Number(weightDialog.value)
-    if (!weightDialog.value.trim() || !Number.isFinite(parsed) || parsed < 0) {
+    const parsed = parseWeight(weightDialog.value)
+    if (parsed === null) {
       setWeightDialog({ ...weightDialog, error: 'Enter a weight of 0 kg or more.' })
       void haptics.reject()
       return
@@ -4401,6 +4418,10 @@ function App() {
     const currentEntry = session
       ? getEntry(session, weightDialog.groupId, weightDialog.variantId)
       : undefined
+    if (weightDialog.increase && currentEntry && parseWeight(currentEntry.weight + nextWeight) === null) {
+      setWeightDialog({ ...weightDialog, error: 'The total weight is too large.' })
+      return
+    }
     const unchanged = weightDialog.increase
       ? currentEntry?.increaseDelta === nextWeight
       : currentEntry?.weight === nextWeight
@@ -4417,7 +4438,7 @@ function App() {
     }
   }
 
-  const setPreviousResult = (status: PreviousResult) => {
+  const setPreviousResult = async (status: PreviousResult, confirmed = false): Promise<boolean | void> => {
     if (!previousDialog) {
       return
     }
@@ -4439,10 +4460,26 @@ function App() {
           ?.groupEntries[previousDialog.groupId]?.entries[previousDialog.variantId]?.result ?? 'missing'
       : data.baselineResults[previousDialog.variantId] ?? 'missing'
     const currentEntry = currentSession.groupEntries[previousDialog.groupId]?.entries[previousDialog.variantId]
-    const reopensIncrease = Boolean(currentEntry?.increaseResolved || currentEntry?.increaseDelta !== undefined)
-    const changed = currentResult !== status || reopensIncrease
-
-    setData((current) => {
+    const reopensIncrease = status === 'success' && Boolean(currentEntry?.increaseResolved || currentEntry?.increaseDelta !== undefined)
+    if (currentResult === status && !reopensIncrease) { setPreviousDialog(null); return }
+    const previous = data.sessions.find(s => s.id === currentTarget.sessionId)
+    if (previous && currentResult !== status) {
+      if (status === 'missing' && !confirmed) {
+        setPreviousDialog(null)
+        setConfirmDialog({
+          title: 'Clear the previous result?',
+          message: formatAbsolute(previous.createdAt) + ' · This removes one result from Progress. The recorded time stays.',
+          confirmLabel: 'Clear result', warning: true, onConfirm: () => setPreviousResult(status, true),
+        })
+        return
+      }
+      if (await storeRecoveryCopy('before-workout-edit', data) === 'error') {
+        setEditError('Could not save the previous workout. Nothing changed.')
+        setConfirmDialog(current => current ? { ...current, message: 'Safety copy failed. Nothing changed.' } : current)
+        return false
+      }
+    }
+    const update = (current: AppData) => {
       const session = current.sessions.find((candidate) => candidate.id === previousDialog.sessionId)
       if (!session) {
         return current
@@ -4481,7 +4518,7 @@ function App() {
           if (isSessionFinished(updated)) {
             return { ...updated, endedEarly: undefined }
           }
-          return candidate.endedEarly ? updated : { ...updated, finishedAt: undefined }
+          return updated
         })
       }
       sessions = sessions.map(reopenIncrease)
@@ -4493,12 +4530,14 @@ function App() {
           ? current.baselineResults
           : { ...current.baselineResults, [previousDialog.variantId]: status },
       }
-    })
-
-    setPreviousDialog(null)
-    if (changed) {
-      void haptics.confirm()
     }
+    if (previous) {
+      if (!await commitReplacement(update(data), undefined, () => committedRef.current === data)) return false
+    } else setData(update)
+    setPreviousDialog(null)
+    if (confirmed) setConfirmDialog(null)
+    else void haptics.confirm()
+    return true
   }
 
   const exportData = async (sourceData: unknown = dataRef.current) => {
@@ -4507,7 +4546,7 @@ function App() {
     setBackupMessage(null)
     if (recoveryDialog) setRecoveryError('')
     try {
-      const contents = JSON.stringify(sourceData, null, 2)
+      const contents = JSON.stringify(sourceData)
       if (backupByteLength(contents) > MAX_BACKUP_BYTES) {
         void haptics.reject()
         setBackupMessage({ target: 'export', text: 'Backup is too large to save.', error: true })
@@ -4558,7 +4597,8 @@ function App() {
               : current)
             return false
           }
-          setData(normalizeData(parsed))
+          if (!await commitReplacement(normalizeData(parsed), undefined, undefined, true)) return false
+          stopRestTimer()
           setBackupMessage({ target: 'import', text: 'Backup imported.' })
           setConfirmDialog(null)
         },
@@ -4569,6 +4609,41 @@ function App() {
     }
   }
 
+  useEffect(() => {
+    if (screen.name === 'settings' || backupBusy !== 'import') return
+    backupRequest.current++
+    cancelBackupRead()
+    setBackupBusy(null)
+  }, [screen.name, backupBusy])
+
+  const restoredBackup = useEffectEvent((method: string, success: boolean, result?: BackupFileResult) => {
+    if (result?.cancelled || (method !== 'open' && method !== 'save')) return
+    if (screen.name === 'main') navigate({ name: 'settings' })
+    if (method === 'open') {
+      if (success && typeof result?.contents === 'string' && !draftRef.current && !dialogOpenRef.current) {
+        prepareBackupImport(result.contents)
+      } else {
+        setBackupMessage({ target: 'import', text: 'Could not open that file. Pick the backup again.', error: true })
+      }
+    } else {
+      const verified = success && result?.saved && result.bytes && result.bytes > 0
+      setBackupMessage({ target: 'export', text: verified ? 'Backup saved and verified.' :
+        'Could not verify the file. Export again to Downloads.', error: !verified })
+    }
+  })
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return
+    let active = true
+    let consumed = false
+    // Android can replace the whole WebView while its document picker is in front.
+    const listener = Promise.resolve().then(() => active ? CapacitorApp.addListener('appRestoredResult', event => {
+      if (!active || consumed || event.pluginId !== 'BackupFiles') return
+      consumed = true
+      restoredBackup(event.methodName, event.success, event.data as BackupFileResult | undefined)
+    }) : undefined).catch(() => undefined)
+    return () => { active = false; void listener.then(handle => handle?.remove()) }
+  }, [])
+
   const requestBackupImport = async () => {
     if (backupBusy !== null) return
     setBackupMessage(null)
@@ -4577,17 +4652,19 @@ function App() {
       return
     }
 
+    const request = ++backupRequest.current
     setBackupBusy('import')
     try {
       const result = await openNativeBackupFile()
-      if (result.cancelled) return
+      if (request !== backupRequest.current || result.cancelled) return
       if (typeof result.contents !== 'string') throw new Error('Backup contents are missing')
       prepareBackupImport(result.contents)
     } catch {
+      if (request !== backupRequest.current) return
       void haptics.reject()
       setBackupMessage({ target: 'import', text: 'Could not open the backup file.', error: true })
     } finally {
-      setBackupBusy(null)
+      if (request === backupRequest.current) setBackupBusy(null)
     }
   }
 
@@ -4597,6 +4674,7 @@ function App() {
     if (!file) {
       return
     }
+    const request = ++backupRequest.current
     setBackupBusy('import')
     setBackupMessage(null)
     if (file.size > MAX_BACKUP_BYTES) {
@@ -4607,12 +4685,14 @@ function App() {
     }
 
     try {
-      prepareBackupImport(await file.text())
+      const contents = await file.text()
+      if (request === backupRequest.current) prepareBackupImport(contents)
     } catch {
+      if (request !== backupRequest.current) return
       void haptics.reject()
       setBackupMessage({ target: 'import', text: 'Could not read the backup file.', error: true })
     } finally {
-      setBackupBusy(null)
+      if (request === backupRequest.current) setBackupBusy(null)
     }
   }
 
@@ -4629,7 +4709,8 @@ function App() {
             : current)
           return false
         }
-        setData(buildInitialData())
+        if (!await commitReplacement(buildInitialData(), undefined, undefined, true)) return false
+        stopRestTimer()
         setConfirmDialog(null)
       },
     })
@@ -4660,7 +4741,7 @@ function App() {
           backLabel="Back to Home"
           onBack={() => goBack({ name: 'main' })}
         >
-          <Suspense fallback={<p className="progress-loading" role="status">Loading analysis…</p>}>
+          <ErrorBoundary fallback={<button type="button" onClick={() => window.history.back()}>Analysis unavailable. Go back</button>}>
             <ProgressAnalysisScreen
               templates={data.templates}
               sessions={data.sessions}
@@ -4675,7 +4756,7 @@ function App() {
               }}
               onBackToWorkout={() => goBack({ name: 'main' })}
             />
-          </Suspense>
+          </ErrorBoundary>
         </Page>
       )
     }
@@ -4732,6 +4813,8 @@ function App() {
         )}
         {previousDialog && (
           <Dialog title="Last attempt">
+            {previousResultLabel(data, previousDialog)}
+            {editError && <p className="auth-error" role="alert">{editError}</p>}
             <div className="choice-list">
               <button className="choice done" type="button" onClick={() => setPreviousResult('success')}>
                 <Icon name="arrow-up" size={18} />
@@ -4799,12 +4882,19 @@ function App() {
 
   return (
     <>
-      {renderScreen()}
       {storageError && (
-        <p className="storage-warning" role="alert">
-          Changes are not being saved. Export a backup before closing the app.
-        </p>
+        <div className="storage-warning" role="alert">
+          <span>{staleWorkoutTab() ? 'Another tab saved newer changes. Export any unsaved work before reopening.' :
+            !workoutDataLoadedSafely() ? 'Some saved data could not be read. Sync is paused. Export what is readable or restore a backup.' :
+            'This device could not save. Free some space and retry.'}</span>
+          <div className="dialog-actions">
+            {workoutDataLoadedSafely() && <button type="button" onClick={retryLocalSave}>{staleWorkoutTab() ? 'Reopen' : 'Retry'}</button>}
+            <button type="button" onClick={() => void exportData()}>Export backup</button>
+          </div>
+          {backupMessage?.target === 'export' && <span>{backupMessage.text}</span>}
+        </div>
       )}
+      {renderScreen()}
       {programDialog && (
         <Dialog title={programDialog.mode === 'create' ? 'New program' : 'Rename program'}>
           <label className="ex-field">
@@ -4886,7 +4976,7 @@ function App() {
             const statusNote = !cloudUser
               ? 'Sign in to sync across devices.'
               : recoverySyncStatus === 'synced'
-                ? 'Available on signed-in devices.'
+                ? recoveryStore.copies.some(c => !c.owner) ? 'Device-only copies stay on this phone.' : 'Available on signed-in devices.'
                 : recoverySyncStatus === 'syncing'
                   ? 'Updating signed-in devices.'
                   : 'Saved on this device.'
@@ -4899,13 +4989,14 @@ function App() {
                     {statusLabel}
                   </span>
                   <small>{statusNote}</small>
+                  {recoveryStorageUsage().damaged > 0 && <span className="cloud-error" role="alert">{recoveryStorageUsage().damaged} damaged copies kept separately. Other copies are available.</span>}
                   <small>{formatRecoveryBytes(recoveryStorageUsage().bytes)} on this device</small>
                   {recoveryLocalError && (
                     <span className="cloud-error" role="alert">{recoveryStorageUsage().issue === 'full'
                       ? 'Recovery storage is full. Export important copies, then delete copies you no longer need.'
                       : 'Recovery storage is unavailable. Close other app tabs and reopen the app. Existing copies have been kept.'}</span>
                   )}
-                  {recoveryError && !recoveryLocalError && recoverySyncStatus !== 'error' && (
+                  {recoveryError && !recoveryLocalError && (
                     <span className="cloud-error" role="alert">{recoveryError}</span>
                   )}
                 </div>
@@ -4925,7 +5016,7 @@ function App() {
                       <span className="recovery-choice-main">
                         <strong>{recoveryReasonLabel(copy.reason)}</strong>
                         <span className="recovery-choice-meta">
-                          <small>{formatAbsolute(copy.createdAt)}</small>
+                          <small>{formatAbsolute(copy.createdAt)}{cloudUser && !copy.owner ? ' · Device only' : ''}</small>
                           {isProtectedRecoveryCopy(copy) ? <em>Protected</em> : <small>Rotating</small>}
                         </span>
                       </span>
@@ -4973,13 +5064,23 @@ function App() {
                 </small>
               </div>
               <p className="dialog-help">Current data is saved before restoring.</p>
+              {!copy.owner && cloudUser && syncReadyRef.current && (
+                <button className="choice" type="button" onClick={async () => {
+                  const account = cloudUser.id
+                  const owned = { ...copy, id: createId(), owner: account, retention: 'protected' as const }
+                  const saved = await applyRecoveryStore(current => cloudUserRef.current?.id === account
+                    ? addRecoverySnapshot(current, owned).store : current, true)
+                  setRecoveryMessage(saved ? 'Copy added to account backups on this device.' : 'Could not save an account copy.')
+                }}>Copy to {cloudUser.email}</button>
+              )}
               {!isProtectedRecoveryCopy(copy) && (
                 <button className="choice" type="button" onClick={async () => {
                   const saved = await applyRecoveryStore(current => ({
                     ...current,
                     copies: current.copies.map(candidate => candidate.id === copy.id ? { ...candidate, retention: 'protected' } : candidate),
                   }), true)
-                  if (saved) setRecoveryMessage('Copy protected until deleted.')
+                  if (saved && recoveryStoreRef.current.copies.some(c => c.id === copy.id && isProtectedRecoveryCopy(c))) setRecoveryMessage('Copy protected until deleted.')
+                  else setRecoveryError('Could not protect this copy. Reopen the list and retry.')
                   void (saved ? haptics.confirm() : haptics.reject())
                 }}>
                   <Icon name="plus" size={18} /><span>Keep this copy</span>
@@ -5034,6 +5135,7 @@ function App() {
           <div className="auth-links">
             <button
               className="auth-switch"
+              disabled={authDialog.busy}
               type="button"
               onClick={() => {
                 setAuthDialog({ ...authDialog, mode: authDialog.mode === 'in' ? 'up' : 'in', error: '', note: '' })
@@ -5051,7 +5153,7 @@ function App() {
           {authDialog.error && <p className="auth-error" role="alert">{authDialog.error}</p>}
           {authDialog.note && <p className="dialog-help">{authDialog.note}</p>}
           <div className="dialog-actions">
-            <button type="button" onClick={() => setAuthDialog(null)}>
+            <button type="button" disabled={authDialog.busy} onClick={() => { authGeneration.current++; setAuthDialog(null) }}>
               Cancel
             </button>
             <button className="primary-action" type="button" disabled={authDialog.busy} aria-busy={authDialog.busy} onClick={submitAuth}>
@@ -5072,6 +5174,27 @@ function App() {
             {syncStatus === 'error' && syncError && <span className="cloud-error">{syncError}</span>}
             {cloudActionError && <span className="cloud-error" role="alert">{cloudActionError}</span>}
             {recoveryLocalError && <small>{syncStatus === 'synced' ? 'Workouts synced. Device recovery storage needs attention.' : 'Device recovery storage needs attention.'}</small>}
+            {recoveryError && <span className="cloud-error" role="alert">{recoveryError}</span>}
+            {accountRepair && <button className="choice" type="button" onClick={() => {
+              const damaged = accountRepair
+              const id = cloudUser.id
+              setAccountDialogOpen(false)
+              setConfirmDialog({
+                title: 'Repair account data?', warning: true, confirmLabel: 'Save and repair',
+                message: 'Keep the damaged original on this device first, then replace the account with this phone’s workouts.',
+                onConfirm: async () => {
+                  if (cloudUserRef.current?.id !== id || !await preserveDamagedAccount(id, damaged)) {
+                    setConfirmDialog(c => c && { ...c, message: 'Could not keep the original. The account is unchanged.' })
+                    return false
+                  }
+                  if (cloudUserRef.current?.id !== id) return false
+                  repairVersion.current = { user: id, original: damaged }
+                  setConfirmDialog(null)
+                  setAccountDialogOpen(true)
+                  retryCloudSync()
+                },
+              })
+            }}>Repair account data</button>}
           </div>
           <div className="choice-list">
             <button className="choice" type="button" onClick={retryCloudSync}>
@@ -5244,7 +5367,7 @@ function App() {
           </label>
           {passwordDialog.error && <p className="auth-error" role="alert">{passwordDialog.error}</p>}
           <div className="dialog-actions">
-            <button type="button" onClick={() => setPasswordDialog(null)}>
+            <button type="button" disabled={passwordDialog.busy} onClick={() => { authGeneration.current++; setPasswordDialog(null) }}>
               Cancel
             </button>
             <button className="primary-action" type="button" disabled={passwordDialog.busy} aria-busy={passwordDialog.busy} onClick={() => void submitPassword()}>
@@ -5255,15 +5378,15 @@ function App() {
       )}
       {syncConflict && (
         <Dialog title="Choose data">
-          <p className="dialog-help">The replaced copy is saved first.</p>
+          <p className="dialog-help">The replaced copy is saved first. Your other device-only backups stay here.</p>
           <div className="choice-list">
             <button className="choice done" type="button" onClick={() => void resolveSyncConflict('account')}>
               <Icon name="cloud" size={18} />
-              <span>Use account data</span>
+              <span>Use account data<small className="copy-summary">{summaryOf(normalizeData(syncConflict.remote.data))}</small></span>
             </button>
             <button className="choice" type="button" onClick={() => void resolveSyncConflict('device')}>
               <Icon name="download" size={18} />
-              <span>Use device data</span>
+              <span>Use device data<small className="copy-summary">{summaryOf(syncConflict.local)}</small></span>
             </button>
           </div>
           <button className="choice-cancel" type="button" onClick={() => void cancelSyncConflict()}>
@@ -5365,6 +5488,7 @@ function App() {
           <p className="dialog-help">{confirmDialog.message}</p>
           <div className="dialog-actions">
             <button
+              disabled={confirmBusy}
               type="button"
               onClick={() => {
                 if (confirmBusyRef.current) return
@@ -5398,7 +5522,7 @@ function App() {
                 }
               }}
             >
-              {confirmDialog.confirmLabel}
+              {confirmBusy ? 'Saving…' : confirmDialog.confirmLabel}
             </button>
           </div>
         </Dialog>
@@ -5435,6 +5559,53 @@ function EmptyState({ text }: { text: string }) {
   return <p className="empty-state">{text}</p>
 }
 
+function activeNames(program: WorkoutProgram, templates: WorkoutTemplate[]) {
+  return templates.filter(t => program.workoutIds.includes(t.id)).map(t => t.name.trim().toLowerCase())
+}
+
+function sameWorkouts(a: AppData, b: AppData) {
+  const relevant = ({ scrollBySession: _scroll, expandedBySession: _expanded, ...workouts }: AppData) => canonicalRecoveryJson(workouts)
+  return relevant(a) === relevant(b)
+}
+
+function summaryOf(data: AppData) {
+  const latest = data.sessions.reduce((date, s) => Math.max(date, s.createdAt), 0)
+  return [data.sessions.length + (data.sessions.length === 1 ? ' workout' : ' workouts'),
+    latest ? formatAbsolute(latest) : '', Object.keys(data.currentSessionByWorkout).length ? '1 open' : ''].filter(Boolean).join(' · ')
+}
+
+function previousResultLabel(data: AppData, dialog: PreviousDialog) {
+  const session = data.sessions.find(s => s.id === dialog.sessionId)
+  if (!session) return null
+  const target = findPreviousTarget(data, dialog.workoutId, session, dialog.groupId, dialog.variantId)
+  const prior = data.sessions.find(s => s.id === target.sessionId)
+  if (!prior) return null
+  const result = prior.groupEntries[dialog.groupId].entries[dialog.variantId].result
+  return <p className="dialog-help">{formatAbsolute(prior.createdAt)} · {result === 'success' ? 'Done' : 'Failed'}. Changing this updates History.</p>
+}
+
+// A single transition for results, swaps and edits. A past session never follows later template changes.
+function transitionSession(data: AppData, id: string, now = Date.now()): AppData {
+  const session = data.sessions.find(s => s.id === id)
+  const template = data.templates.find(t => t.id === session?.workoutId)
+  if (!session || !template || session.endedEarly) return data
+  const visible = displayedGroups(template.groups)
+  const done = visible.length > 0 && visible.every(({ group }) =>
+    session.groupEntries[group.id]?.entries[group.activeVariantId]?.result)
+  const updated = {
+    ...session, workoutSnapshot: snapshotWorkoutForSession(template, session),
+    finishedAt: done ? session.finishedAt ?? Math.max(session.createdAt + 1, now) : undefined,
+  }
+  return {
+    ...data, sessions: data.sessions.map(candidate => candidate.id === id ? updated : candidate),
+    currentSessionByWorkout: done ? {} : { [session.workoutId]: id },
+  }
+}
+
+function nextWeightFor(data: AppData, workoutId: WorkoutId, variant: ExerciseVariant) {
+  return variant.plannedWeight ?? getLatestWeight(data, workoutId, variant.id) ?? variant.weight
+}
+
 function buildInitialData(): AppData {
   const variantPrefs: Record<string, string> = {}
   const baselineResults: Record<string, PreviousResult> = {}
@@ -5466,13 +5637,14 @@ function buildInitialData(): AppData {
 
 function loadData(): AppData {
   const saved = getWorkoutDataRaw()
-  if (!saved) {
-    return buildInitialData()
-  }
-
+  if (saved === null) return buildInitialData()
   try {
-    return normalizeData(JSON.parse(saved))
+    const value = JSON.parse(saved)
+    const result = normalizeData(value)
+    if (!isValidBackup(value) || !isValidBackup(result) || value.sessions.length !== result.sessions.length) flagDamagedWorkout()
+    return result
   } catch {
+    flagDamagedWorkout()
     return buildInitialData()
   }
 }
@@ -5620,7 +5792,7 @@ function createSession(workoutId: WorkoutId, data: AppData, sessionId: string): 
     programId: program.id,
     programName: program.name,
     workoutName: workout.name,
-    workoutSnapshot: structuredClone(workout),
+    workoutSnapshot: cloneWorkoutData(workout),
     createdAt: Date.now(),
     groupEntries,
   }
@@ -5628,7 +5800,7 @@ function createSession(workoutId: WorkoutId, data: AppData, sessionId: string): 
 
 function createSessionEntry(data: AppData, workoutId: WorkoutId, variant: ExerciseVariant): SessionExercise {
   return {
-    weight: getLatestWeight(data, workoutId, variant.id) ?? variant.weight,
+    weight: nextWeightFor(data, workoutId, variant),
     setup: variant.setup,
     sets: variant.sets,
     reps: variant.reps,
@@ -5647,7 +5819,7 @@ let templatesRef: WorkoutTemplate[] = defaultWorkouts
 let currentSessionIdsRef = new Set<string>()
 
 function cloneWorkouts(): WorkoutTemplate[] {
-  return structuredClone(defaultWorkouts)
+  return cloneWorkoutData(defaultWorkouts)
 }
 
 function getWorkout(workoutId: WorkoutId) {
@@ -5750,21 +5922,32 @@ function updateSessionEntry(
   }
 }
 
-function getLatestWeight(data: AppData, workoutId: WorkoutId, variantId: string) {
-  const latest = data.sessions
-    .filter((session) => session.workoutId === workoutId)
-    .sort((a, b) => b.createdAt - a.createdAt)
-    .find((session) =>
-      Object.values(session.groupEntries).some((groupEntry) => groupEntry.entries[variantId]?.weight !== undefined),
-    )
-
-  if (!latest) {
-    return null
+// The countdown rerenders every second. Reuse the index until the session array changes.
+const historyIndexes = new WeakMap<WorkoutSession[], Map<string, WorkoutSession[]>>()
+function historyFor(data: AppData, workoutId: string) {
+  let index = historyIndexes.get(data.sessions)
+  if (!index) {
+    index = new Map<string, WorkoutSession[]>()
+    for (const session of data.sessions) {
+      if (!index.has(session.workoutId)) index.set(session.workoutId, [])
+      index.get(session.workoutId)!.push(session)
+    }
+    for (const sessions of index.values()) sessions.sort((a,b) => b.createdAt - a.createdAt)
+    historyIndexes.set(data.sessions, index)
   }
-
-  const entry = Object.values(latest.groupEntries).find((groupEntry) => groupEntry.entries[variantId]?.weight !== undefined)
-  return entry?.entries[variantId].weight ?? null
+  return index.get(workoutId) ?? []
 }
+
+function getLatestWeight(data: AppData, workoutId: WorkoutId, variantId: string) {
+  for (const session of historyFor(data, workoutId)) {
+    for (const group of Object.values(session.groupEntries)) {
+      if (group.entries[variantId]) return group.entries[variantId].weight
+    }
+  }
+  return null
+}
+
+const streakCache = new WeakMap<WorkoutSession[], Map<string, ReturnType<typeof resultStreak>>>()
 
 function getPreviousResultStreak(
   data: AppData,
@@ -5773,16 +5956,21 @@ function getPreviousResultStreak(
   groupId: string,
   variantId: string,
 ) {
-  const results = data.sessions
-    .filter((candidate) => candidate.workoutId === workoutId && candidate.createdAt < session.createdAt)
-    .sort((a, b) => b.createdAt - a.createdAt)
+  const key = JSON.stringify([session.id, groupId, variantId, data.baselineResults[variantId]])
+  const cache = streakCache.get(data.sessions) ?? new Map<string, ReturnType<typeof resultStreak>>()
+  if (cache.has(key)) return cache.get(key)!
+  const results = historyFor(data, workoutId)
+    .filter(candidate => candidate.createdAt < session.createdAt)
     .flatMap((candidate) => {
       const result = candidate.groupEntries[groupId]?.entries[variantId]?.result
       return result ? [result] : []
     })
   const baseline = data.baselineResults[variantId]
 
-  return resultStreak(results, baseline === 'missing' ? undefined : baseline)
+  const result = resultStreak(results, baseline === 'missing' ? undefined : baseline)
+  cache.set(key, result)
+  streakCache.set(data.sessions, cache)
+  return result
 }
 
 function findPreviousTarget(
@@ -5796,10 +5984,8 @@ function findPreviousTarget(
   // not merely one where an entry exists — every variant gets a carried-forward entry each session, so
   // matching on the entry alone would always return the immediately-previous session. This is what
   // makes a swap show its own real last result, even if that was many sessions ago.
-  const previous = data.sessions
-    .filter((candidate) => candidate.workoutId === workoutId && candidate.createdAt < session.createdAt)
-    .sort((a, b) => b.createdAt - a.createdAt)
-    .find((candidate) => candidate.groupEntries[groupId]?.entries[variantId]?.result)
+  const previous = historyFor(data, workoutId).find(candidate =>
+    candidate.createdAt < session.createdAt && candidate.groupEntries[groupId]?.entries[variantId]?.result)
 
   return previous ? { sessionId: previous.id } : { sessionId: null }
 }
@@ -5835,7 +6021,7 @@ function sessionStatusLabel(status: SessionHistoryStatus) {
 }
 
 function isSessionClosed(session: WorkoutSession) {
-  return sessionHistoryStatus(session) !== 'unfinished'
+  return session.finishedAt !== undefined || sessionHistoryStatus(session) !== 'unfinished'
 }
 
 type DaySession = { status: SessionHistoryStatus; sessionId: string; createdAt: number }
@@ -5953,7 +6139,7 @@ function removeKey<T>(record: Record<string, T>, key: string) {
 }
 
 function roundWeight(value: number) {
-  return Math.round(value * 100) / 100
+  return parseWeight(value) ?? 0
 }
 
 function formatWeight(value: number) {
@@ -5990,7 +6176,7 @@ function formatRelative(timestamp: number) {
     return plural(days, 'day')
   }
   const months = Math.floor(days / 30)
-  if (months < 12) {
+  if (days < 365) {
     return plural(months, 'month')
   }
   return plural(Math.floor(days / 365), 'year')
@@ -6019,6 +6205,7 @@ function formatMenuDate() {
 // Weekday, day, month and time — e.g. "Tue 24 Jun, 19:40". Shown alongside the relative label.
 function formatAbsolute(timestamp: number) {
   return new Intl.DateTimeFormat(undefined, {
+    year: new Date(timestamp).getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
     weekday: 'short',
     day: 'numeric',
     month: 'short',

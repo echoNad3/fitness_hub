@@ -1,3 +1,4 @@
+import { parseWeight } from './workoutValues'
 import { useRef, useState } from 'react'
 import type { ComponentType, CSSProperties } from 'react'
 import {
@@ -42,6 +43,7 @@ export type WorkoutEditorItem = {
   canLink: boolean
   canToggleHidden: boolean
   onToggle: () => void
+  onWeightValidity: (valid: boolean) => void
   onVariant: (patch: Partial<ExerciseVariant>) => void
   onRest: (value: number) => void
   onRemove: () => void
@@ -60,14 +62,14 @@ const blurOnEnter = (event: { key: string; currentTarget: HTMLInputElement }) =>
   if (event.key === 'Enter') event.currentTarget.blur()
 }
 
-const roundWeight = (value: number) => Math.round(value * 100) / 100
-
 function VariantFields({
   variant,
   onPatch,
+  onWeightValidity,
   Icon,
 }: {
   variant: ExerciseVariant
+  onWeightValidity: (valid: boolean) => void
   onPatch: (patch: Partial<ExerciseVariant>) => void
   Icon: IconComponent
 }) {
@@ -147,13 +149,13 @@ function VariantFields({
 
   const commitWeight = () => {
     if (weightDraft === null) return
-    const parsed = Number(weightDraft)
-    if (weightDraft.trim() !== '' && Number.isFinite(parsed) && parsed >= 0) {
-      const nextWeight = roundWeight(parsed)
-      if (nextWeight !== weight) onPatch({ weight: nextWeight })
-    } else {
+    const parsed = parseWeight(weightDraft)
+    onWeightValidity(parsed !== null)
+    if (parsed === null) {
       void haptics.reject()
+      return
     }
+    if (parsed !== weight) onPatch({ weight: parsed })
     setWeightDraft(null)
   }
 
@@ -271,7 +273,8 @@ function VariantFields({
           inputMode="decimal"
           min={0}
           value={weightDraft ?? String(weight)}
-          onFocus={() => setWeightDraft(String(weight))}
+          aria-invalid={weightDraft !== null && parseWeight(weightDraft) === null}
+          onFocus={() => setWeightDraft(value => value ?? String(weight))}
           onChange={(event) => setWeightDraft(event.target.value)}
           onBlur={commitWeight}
           onKeyDown={blurOnEnter}
@@ -384,7 +387,7 @@ function EditableExerciseItem(props: WorkoutEditorItem & { Icon: IconComponent }
       <div className="ws-item-body" aria-hidden={!isExpanded} inert={!isExpanded}>
         <div className="ws-item-body-inner">
           <div className="ws-editor">
-            <VariantFields variant={variant} onPatch={props.onVariant} Icon={Icon} />
+            <VariantFields variant={variant} onPatch={props.onVariant} onWeightValidity={props.onWeightValidity} Icon={Icon} />
 
             <div className="ex-field ex-slot-rest">
               <span>Rest time</span>

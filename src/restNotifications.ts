@@ -1,7 +1,7 @@
 import { Capacitor } from '@capacitor/core'
 import { RestAlarm } from './restAlarm'
 
-export type RestNotificationStatus = 'scheduled' | 'failed' | 'outdated' | 'web'
+export type RestNotificationStatus = 'scheduled' | 'failed' | 'outdated' | 'web' | 'limited' | 'skipped'
 
 export interface RestNotificationResult {
   status: RestNotificationStatus
@@ -15,26 +15,27 @@ export interface RestNotificationResult {
 // notification, and the in-app timer all use this one end timestamp, so they cannot drift apart.
 // On the web/PWA it is a no-op — browsers can't run code while locked, so the visible in-app
 // timer is the only alert there.
-export async function scheduleRestNotification(endsAt: number): Promise<RestNotificationResult> {
+export async function scheduleRestNotification(endsAt: number, current = () => true): Promise<RestNotificationResult> {
   if (!Capacitor.isNativePlatform()) {
     return { status: 'web' }
   }
 
   try {
-    if (endsAt <= Date.now()) {
-      return { status: 'failed', detail: 'Rest time already ended.' }
-    }
+    if (!current() || endsAt <= Date.now()) return { status: 'skipped' }
     await RestAlarm.cancel()
+    if (!current() || endsAt <= Date.now()) return { status: 'skipped' }
     // Capacitor's Android getDouble() reads Double/Integer/Float but NOT Long, and an epoch-ms
     // timestamp is too large for an int — so a whole number arrives as a Long and reads back as
     // null ("Missing 'at' timestamp"). Adding a fractional part forces the bridge to serialize it
     // as a Double; the native side truncates the fraction with longValue(), so the time is exact.
     const result = await RestAlarm.schedule({ at: endsAt + 0.5 })
-    if (!result.exact) {
-      return { status: 'failed', detail: 'Allow Alarms and reminders for Fitness Hub.' }
-    }
-    if (!result.notification) {
-      return { status: 'failed', detail: 'Allow notifications to see the rest countdown.' }
+    if (result.skipped || !current() || Date.now() >= endsAt) return { status: 'skipped' }
+    if (result.scheduled && (!result.exact || !result.notification)) {
+      const detail = [
+        !result.exact && 'The buzz may be late. Allow Alarms and reminders.',
+        !result.notification && 'Allow notifications for the lock-screen countdown.',
+      ].filter(Boolean).join(' ')
+      return { status: 'limited', detail }
     }
     if (result.scheduled) {
       return { status: 'scheduled' }

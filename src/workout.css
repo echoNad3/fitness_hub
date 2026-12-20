@@ -9,6 +9,7 @@
   padding: 0 14px;
   display: grid;
   align-content: start;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   background:
     radial-gradient(circle at 82% -8%, var(--page-glow), transparent 30%),
@@ -26,7 +27,7 @@
   margin: 0 -14px 6px;
   padding: calc(12px + env(safe-area-inset-top)) 14px 12px;
   display: grid;
-  grid-template-columns: 42px minmax(0, 1fr) 42px;
+  grid-template-columns: var(--tap) minmax(0, 1fr) var(--tap);
   align-items: center;
   gap: 8px;
   background: var(--workout-header);
@@ -168,7 +169,7 @@
   min-height: 66px;
   padding: 16px;
   display: grid;
-  grid-template-columns: auto auto 1fr auto;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
   color: var(--text);
@@ -265,6 +266,11 @@
 }
 
 /* Optional per-exercise note ("grip felt off") — one quiet line between the facts and guidance. */
+.ws-note, .ws-guide, .ws-item {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .ws-note {
   padding: 0 2px;
   color: var(--muted);
@@ -275,7 +281,7 @@
 .ws-guide {
   width: 100%;
   display: grid;
-  grid-template-columns: auto 1fr;
+  grid-template-columns: auto minmax(0, 1fr);
   gap: 9px;
   align-items: center;
   padding: 10px 12px;

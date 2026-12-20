@@ -223,6 +223,8 @@
 }
 
 .start-next-main {
+  min-width: 0;
+  overflow-wrap: anywhere;
   display: grid;
   gap: 2px;
 }
@@ -248,6 +250,8 @@
 }
 
 .start-other {
+  overflow-wrap: anywhere;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;

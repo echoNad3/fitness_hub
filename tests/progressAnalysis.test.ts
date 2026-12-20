@@ -272,3 +272,17 @@ test('progress comes from history snapshots after a program is deleted and disap
     now: NOW,
   }), [])
 })
+
+test('latest attempt supplies the picker name and muscle without changing old loads or units', () => {
+  const snapshot = structuredClone(templates[0])
+  Object.assign(snapshot.groups[0].variants[0], { name: 'Updated exercise', category: 'BACK' })
+  const data = [
+    { ...session('new', 1, 42.11, 6, 'success', false), workoutSnapshot: snapshot, workoutName: 'Latest day' },
+    { ...session('old', 2, 20, 6, 'failure', true), workoutSnapshot: templates[0], workoutName: 'Old day' },
+  ]
+  const [series] = buildProgressSeries(templates, data, { period: 'all', metric: 'load', now: NOW })
+  assert.equal(series.name, 'Updated exercise')
+  assert.equal(series.category, 'BACK')
+  assert.equal(series.workoutName, 'Latest day')
+  assert.deepEqual(series.points.map(({ load, perHand }) => [load, perHand]), [[20, true], [42.11, false]])
+})

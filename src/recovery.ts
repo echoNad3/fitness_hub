@@ -1,4 +1,4 @@
-import { getRecoveryStoreRaw, initializeRecoveryStorage, persistRecoveryStoreValue } from './recoveryStorage.ts'
+import { getInitializedRecoveryStore, getRecoveryStoreRaw, initializeRecoveryStorage, persistRecoveryStoreValue } from './recoveryStorage.ts'
 
 export const RECOVERY_STORAGE_KEY = 'fitness-hub-recovery-v1'
 export const MAX_AUTOMATIC_RECOVERY_COPIES = 3
@@ -24,6 +24,8 @@ export type RecoverySnapshot = {
   id: string
   createdAt: number
   reason: RecoveryReason
+  // Local routing only. An absent owner means this copy stays on this device.
+  owner?: string
   hash: string
   data: unknown
   // Missing on older copies, which keep their original protected-until-deleted promise.
@@ -33,10 +35,11 @@ export type RecoverySnapshot = {
 export type RecoveryStore = {
   copies: RecoverySnapshot[]
   deletedIds: string[]
+  pendingDeletes?: Record<string, string>
 }
 
 const RECOVERY_REASON_SET = new Set<RecoveryReason>(RECOVERY_REASONS)
-const copyInfo = new WeakMap<RecoverySnapshot, { hash: string; serialized: string; bytes: number }>()
+const copyInfo = new WeakMap<RecoverySnapshot, { hash: string; serialized: string; bytes: number; rollingBytes: number }>()
 
 export const emptyRecoveryStore = (): RecoveryStore => ({ copies: [], deletedIds: [] })
 
@@ -76,6 +79,20 @@ function serializedByteLength(value: string) {
   return new TextEncoder().encode(value).byteLength
 }
 
+// jsonb::text separates keys and elements with one space. Count those separators without
+// touching commas, quotes or colons in user text. The individual export limit stays compact.
+export function recoveryRollingBytes(serialized: string, compact = serializedByteLength(serialized)) {
+  let quoted = false
+  let bytes = compact
+  for (let i = 0; i < serialized.length; i++) {
+    const char = serialized[i]
+    if (quoted && char === '\\') i++
+    else if (char === '"') quoted = !quoted
+    else if (!quoted && (char === ',' || char === ':')) bytes++
+  }
+  return bytes
+}
+
 function fingerprint(value: string) {
   let hash = 0x811c9dc5
   for (let index = 0; index < value.length; index += 1) {
@@ -91,7 +108,7 @@ export function recoveryDataHash(data: unknown) {
   if (bytes > MAX_RECOVERY_COPY_BYTES) {
     throw new Error('Workout data is too large for a recovery copy.')
   }
-  return { hash: `v2:${fingerprint(serialized)}`, serialized, bytes }
+  return { hash: `v2:${fingerprint(serialized)}`, serialized, bytes, rollingBytes: recoveryRollingBytes(serialized, bytes) }
 }
 
 function info(copy: RecoverySnapshot) {
@@ -101,6 +118,7 @@ function info(copy: RecoverySnapshot) {
 }
 
 function sameData(first: RecoverySnapshot, second: RecoverySnapshot) {
+  if (first.owner !== second.owner) return false
   const a = info(first)
   const b = info(second)
   return a.hash === b.hash && a.serialized === b.serialized
@@ -133,13 +151,32 @@ function uniqueIds(ids: string[]) {
   return [...new Set(ids.filter((id) => id.trim().length > 0))]
 }
 
+function compareId(a: RecoverySnapshot, b: RecoverySnapshot) {
+  return b.createdAt - a.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+}
+
 function keepNewest(copies: RecoverySnapshot[]) {
+  // Rolling and automatic limits are independent for each account and the device-only archive.
+  const buckets = new Map<string, RecoverySnapshot[]>()
+  for (const copy of copies) {
+    const key = copy.owner ?? ''
+    if (!buckets.has(key)) buckets.set(key, [])
+    buckets.get(key)!.push(copy)
+  }
+  const retained = [...buckets.values()].map(keepForOwner)
+  return { copies: retained.flatMap(r => r.copies).sort(compareId), prunedIds: retained.flatMap(r => r.prunedIds) }
+}
+
+function keepForOwner(copies: RecoverySnapshot[]) {
   const byId = new Map<string, RecoverySnapshot>()
   for (const copy of copies) {
     const current = byId.get(copy.id)
-    if (!current || copy.createdAt > current.createdAt) byId.set(copy.id, copy)
+    if (current && current.hash === copy.hash && (isProtectedRecoveryCopy(current) || isProtectedRecoveryCopy(copy))) {
+      const newer = copy.createdAt > current.createdAt ? copy : current
+      byId.set(copy.id, isProtectedRecoveryCopy(newer) ? newer : { ...newer, retention: 'protected' })
+    } else if (!current || copy.createdAt > current.createdAt) byId.set(copy.id, copy)
   }
-  const sorted = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id))
+  const sorted = [...byId.values()].sort(compareId)
   const automaticIds = new Set(
     sorted
       .filter((copy) => copy.reason === 'automatic' && !isProtectedRecoveryCopy(copy))
@@ -151,11 +188,10 @@ function keepNewest(copies: RecoverySnapshot[]) {
   const kept = sorted.filter((copy) => {
     if (isProtectedRecoveryCopy(copy)) return true
     if (copy.reason === 'automatic' && !automaticIds.has(copy.id)) return false
-    const bytes = info(copy).bytes
-    if (rollingCount >= MAX_ROLLING_RECOVERY_COPIES || rollingBytes + bytes > MAX_ROLLING_RECOVERY_BYTES) return false
+    const bytes = info(copy).rollingBytes
     rollingCount += 1
     rollingBytes += bytes
-    return true
+    return rollingCount <= MAX_ROLLING_RECOVERY_COPIES && rollingBytes <= MAX_ROLLING_RECOVERY_BYTES
   })
   const keptIds = new Set(kept.map((copy) => copy.id))
   return {
@@ -178,6 +214,7 @@ export function addRecoverySnapshot(store: RecoveryStore, snapshot: RecoverySnap
       return {
         created: true,
         store: {
+          ...store,
           copies: kept.copies,
           deletedIds: uniqueIds([...store.deletedIds, latest.id, ...kept.prunedIds]),
         },
@@ -196,14 +233,17 @@ export function addRecoverySnapshot(store: RecoveryStore, snapshot: RecoverySnap
   return {
     created: true,
     store: {
+      ...store,
       copies: kept.copies,
       deletedIds: uniqueIds([...store.deletedIds, ...kept.prunedIds]),
     },
   }
 }
 
-export function deleteRecoverySnapshot(store: RecoveryStore, id: string): RecoveryStore {
+export function deleteRecoverySnapshot(store: RecoveryStore, id: string, owner?: string): RecoveryStore {
   return {
+    ...store,
+    ...(owner ? { pendingDeletes: { ...store.pendingDeletes, [id]: owner } } : {}),
     copies: store.copies.filter((copy) => copy.id !== id),
     deletedIds: uniqueIds([...store.deletedIds, id]),
   }
@@ -226,6 +266,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
+function isNonEmptyOwner(owner: unknown) {
+  return typeof owner === 'string' && owner.length > 0
+}
+
 export function isRecoverySnapshot(
   value: unknown,
   isValidData: (data: unknown) => boolean,
@@ -235,7 +279,8 @@ export function isRecoverySnapshot(
     typeof value.id === 'string' &&
     value.id.trim().length > 0 &&
     typeof value.createdAt === 'number' &&
-    Number.isFinite(value.createdAt) &&
+    Number.isFinite(new Date(value.createdAt).getTime()) &&
+    (value.owner === undefined || isNonEmptyOwner(value.owner)) &&
     value.createdAt > 0 &&
     typeof value.reason === 'string' &&
     RECOVERY_REASON_SET.has(value.reason as RecoveryReason) &&
@@ -285,20 +330,17 @@ export function parseRecoveryStore(
 }
 
 export function loadRecoveryStore(isValidData: (data: unknown) => boolean) {
-  return parseRecoveryStore(getRecoveryStoreRaw(), isValidData)
+  return getInitializedRecoveryStore() ?? parseRecoveryStore(getRecoveryStoreRaw(), isValidData)
 }
 
 export function initializeRecoveryStore(isValidData: (data: unknown) => boolean) {
-  return initializeRecoveryStorage((currentRaw, legacyRaw) => {
-    const current = parseRecoveryStore(currentRaw, isValidData)
-    const legacy = parseRecoveryStore(legacyRaw, isValidData)
-    const deletedIds = uniqueIds([...current.deletedIds, ...legacy.deletedIds])
-    const merged = mergeRecoverySnapshots(current.copies, legacy.copies, deletedIds)
-    return JSON.stringify({
-      copies: merged.copies,
-      deletedIds: uniqueIds([...deletedIds, ...merged.prunedIds]),
-    })
-  })
+  return initializeRecoveryStorage(
+    (copy): copy is RecoverySnapshot => isRecoverySnapshot(copy, isValidData),
+    (copies, deletedIds) => {
+      const merged = mergeRecoverySnapshots(copies, [], deletedIds)
+      return { copies: merged.copies, deletedIds: uniqueIds([...deletedIds, ...merged.prunedIds]) }
+    },
+  )
 }
 
 export function persistRecoveryStore(store: RecoveryStore) {

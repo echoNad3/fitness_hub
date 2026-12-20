@@ -929,8 +929,8 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await page.getByRole('button', { name: /Exercise: Incline Dumbbell Press/ }).click()
   await page.getByRole('dialog', { name: 'Choose exercise' }).getByRole('button', { name: 'Cable Fly' }).click()
   await expect(page.locator('.progress-exercise-trigger')).toContainText('0 attempts')
-  await expect(page.getByRole('img', { name: /No estimated 1RM data in this range/ })).toBeVisible()
-  await expect(page.locator('.progress-empty-chart')).toContainText('No attempts to chart')
+  await expect(page.getByRole('img', { name: /No attempts in this range/ })).toBeVisible()
+  await expect(page.locator('.progress-empty-chart')).toContainText('No attempts in this range.')
 
   await page.getByRole('button', { name: /Exercise: Cable Fly/ }).click()
   await page.getByRole('dialog', { name: 'Choose exercise' }).getByRole('button', { name: 'Incline Dumbbell Press' }).click()

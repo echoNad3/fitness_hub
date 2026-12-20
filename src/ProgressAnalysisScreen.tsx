@@ -63,7 +63,7 @@ export default function ProgressAnalysisScreen({
   const hasAnyAttempts = sessions.some((session) => Object.values(session.groupEntries).some((group) =>
     Object.values(group.entries).some((entry) => entry.result),
   ))
-  const emptyText = selectedOption && metric === 'estimated-1rm'
+  const emptyText = selectedOption && rangeLoadSeries?.points.length && metric === 'estimated-1rm'
     ? 'No estimated 1RM data in this range. Reps must be 1–30.'
     : selectedOption ? 'No attempts in this range.'
       : hasAnyAttempts ? 'No recorded exercises in this program.' : 'Finish a workout to see progress.'
@@ -154,10 +154,9 @@ export default function ProgressAnalysisScreen({
           <>
             <div className="progress-empty-chart" role="img" aria-label={emptyText}>
               <span /><span /><span /><span />
-              <strong>No attempts to chart</strong>
+              <strong>{emptyText}</strong>
             </div>
             <div className="progress-empty">
-              <p>{emptyText}</p>
               {!hasAnyAttempts && <button className="progress-text-action" type="button" onClick={onBackToWorkout}>Go to Home</button>}
               {hasAnyAttempts && !selectedOption && <button className="progress-text-action" type="button" onClick={() => onPickerChange('program')}>Change range</button>}
             </div>

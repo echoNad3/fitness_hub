@@ -1,5 +1,6 @@
 export type StoredRestTimer = {
   endsAt: number
+  sessionId?: string
   duration: number
 }
 
@@ -22,7 +23,7 @@ export function parseStoredRestTimer(value: string | null, now: number): StoredR
       Number.isFinite(candidate.duration) &&
       candidate.duration > 0 &&
       candidate.duration <= MAX_STORED_REST_DURATION_SECONDS
-      ? { endsAt: candidate.endsAt, duration: candidate.duration }
+      ? { endsAt: candidate.endsAt, duration: candidate.duration, ...(typeof candidate.sessionId === 'string' ? { sessionId: candidate.sessionId } : {}) }
       : null
   } catch {
     return null

@@ -1,3 +1,4 @@
+import { recoveryRollingBytes } from '../src/recovery.ts'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
@@ -88,10 +89,24 @@ test('real PostgreSQL recovery migration, retention, tombstones, and account iso
           values ($1,$2,now() + ($3::text || ' seconds')::interval,'before-cloud-replace',$2,$4,'rolling')`,
           [owner, `large-${index}`, index + 100, data])
       }
-      const size = await db.query<{ bytes: number }>("select sum(pg_column_size(data))::integer as bytes from public.app_recovery_snapshots where retention='rolling'")
+      const size = await db.query<{ bytes: number }>("select sum(retention_bytes)::integer as bytes from public.app_recovery_snapshots where retention='rolling'")
       assert.ok(size.rows[0].bytes <= 20 * 1024 * 1024)
       assert.equal((await db.query("select id from public.app_recovery_snapshots where id in ('legacy','manual')")).rows.length, 2)
       assert.equal((await db.query("select id from public.app_recovery_snapshots where id='large-4'")).rows.length, 1)
+    })
+
+    await t.test('compression and tied timestamps cannot change which copies fit', async () => {
+      const data = JSON.stringify({ sessions: [], note: 'é,":', payload: 'x'.repeat(5.25 * 1024 * 1024) })
+      for (const id of ['z', 'B', 'a', 'A', 'c']) {
+        await db.query(`insert into public.app_recovery_snapshots
+          (user_id,id,created_at,reason,data_hash,data,retention)
+          values ($1,$2,'2099-01-01','before-cloud-replace',$2,$3,'rolling')`, [owner, id, data])
+      }
+      const result = await db.query<{ id: string; retention_bytes: number }>(
+        `select id, retention_bytes from public.app_recovery_snapshots where retention='rolling' order by id collate "C"`)
+      assert.deepEqual(result.rows.map(row => row.id), ['A', 'B', 'a'])
+      assert.equal(result.rows[0].retention_bytes, recoveryRollingBytes(data))
+      assert.equal((await db.query("select id from public.app_recovery_deletions where id in ('z','c')")).rows.length, 2)
     })
 
     await t.test('authenticated and anonymous clients cannot read another account', async () => {

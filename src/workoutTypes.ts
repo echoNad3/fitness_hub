@@ -14,4 +14,5 @@ export type ExerciseVariant = {
   perHand: boolean
   lastResult: PreviousResult
   note?: string
+  plannedWeight?: number
 }

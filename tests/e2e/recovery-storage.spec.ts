@@ -103,7 +103,13 @@ for (const { failWrites, headroom, cloudFallback } of [
     } else {
       await expect(account).toContainText('Synced')
       await expect.poll(() => uploaded).toEqual(fixture.data)
-      await expect.poll(() => savedCopies.some((value) => (value as { id: string }).id === 'protected-copy')).toBe(true)
+      // A synced workout key does not identify the owner of legacy backups.
+      expect(savedCopies.some(value => (value as { id: string }).id === 'protected-copy')).toBe(false)
+      expect(await page.evaluate(async () => {
+        const { loadRecoveryStore } = await import('/src/recovery.ts')
+        const { isValidBackup } = await import('/src/dataValidation.ts')
+        return loadRecoveryStore(isValidBackup).copies.some(copy => copy.id === 'protected-copy' && !copy.owner)
+      })).toBe(true)
       if (cloudFallback) {
         await expect(account.getByRole('button', { name: 'Manage recovery copies' })).toBeVisible()
         expect(await page.evaluate(async () => localStorage.getItem('fitness-hub-recovery-v1'))).toBe(fixture.legacy)
@@ -287,10 +293,11 @@ test('missing device data cannot overwrite an account using a stale sync timesta
   await page.route('**/android-release.json*', route => route.fulfill({ json: { build: 77, publishedAt: 1_700_000_000_000 } }))
   await page.route('**/storage-fixture', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Storage fixture</title>' }))
   let uploads = 0
+  const accountVersion = new Date(Date.now() - 60_000).toISOString()
   await page.route('https://jrsowjbxenkrmzzknnab.supabase.co/**', route => {
     if (new URL(route.request().url()).pathname.endsWith('/app_state')) {
       if (route.request().method() !== 'GET') uploads++
-      return route.fulfill({ json: { data: { sessions: [], restSeconds: 123 }, updated_at: new Date(Date.now() - 60_000).toISOString() } })
+      return route.fulfill({ json: { data: { sessions: [], restSeconds: 123 }, updated_at: accountVersion } })
     }
     return route.fulfill({ json: [] })
   })

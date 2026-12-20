@@ -1,37 +1,18 @@
-export type CloudInsertResult = 'inserted' | 'conflict'
-
-export type ConditionalCloudWriter = {
-  updateIfOlder: () => Promise<boolean>
-  insert: () => Promise<CloudInsertResult>
-  readUpdatedAt: () => Promise<number | null>
-}
-
 export class CloudWriteConflictError extends Error {
   constructor() {
-    super('Newer account changes were saved by another device. Retry sync.')
+    super('Another device saved changes. Retry sync.')
     this.name = 'CloudWriteConflictError'
   }
 }
 
-// Updates are guarded by the timestamp in the database itself. This prevents a slow request from
-// an older device from landing after a newer request and replacing the newer workout data.
-export async function saveNewestCloudState(
-  writer: ConditionalCloudWriter,
-  updatedAt: number,
-) {
-  if (await writer.updateIfOlder()) return
+type ConditionalCloudWriter = {
+  update: (observed: string) => Promise<boolean>
+  insert: () => Promise<boolean>
+}
 
-  const insertResult = await writer.insert()
-  if (insertResult === 'inserted') return
-
-  // Another device may have inserted the first row between our update and insert. Retry the same
-  // atomic timestamp guard once so the newer of those two writes still wins.
-  if (await writer.updateIfOlder()) return
-
-  const remoteUpdatedAt = await writer.readUpdatedAt()
-  if (remoteUpdatedAt !== null && remoteUpdatedAt >= updatedAt) {
-    throw new CloudWriteConflictError()
-  }
-
-  throw new Error('Account data could not be saved safely. Retry sync.')
+// The caller must read and back up a competing version before retrying. Never turn
+// a missing row into a blind update or recreate a deleted row on a failed update.
+export async function saveObservedCloudState(writer: ConditionalCloudWriter, observed: string | null) {
+  const committed = observed === null ? await writer.insert() : await writer.update(observed)
+  if (!committed) throw new CloudWriteConflictError()
 }

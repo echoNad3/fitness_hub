@@ -32,8 +32,9 @@ export function parseCachedLatestApk(cached: string | null): LatestApk | null {
   }
 }
 
-export async function fetchLatestApk(): Promise<LatestApk | null> {
-  const manifest = await fetchLatestManifest()
+export async function fetchLatestApk(signal?: AbortSignal): Promise<LatestApk | null> {
+  const manifest = await fetchLatestManifest(signal)
+  if (signal?.aborted) return readCachedLatestApk()
   if (manifest) {
     setStored(LATEST_RELEASE_CACHE_KEY, JSON.stringify(manifest))
     return manifest
@@ -41,6 +42,7 @@ export async function fetchLatestApk(): Promise<LatestApk | null> {
 
   try {
     const response = await fetch(LATEST_RELEASE_API, {
+      signal,
       headers: { Accept: 'application/vnd.github+json' },
       cache: 'no-store',
     })
@@ -53,7 +55,7 @@ export async function fetchLatestApk(): Promise<LatestApk | null> {
       build: parseBuild(release.tag_name) ?? parseBuild(release.name),
       publishedAt,
     })
-    if (!latest) {
+    if (signal?.aborted || !latest) {
       return readCachedLatestApk()
     }
     setStored(LATEST_RELEASE_CACHE_KEY, JSON.stringify(latest))
@@ -63,7 +65,7 @@ export async function fetchLatestApk(): Promise<LatestApk | null> {
   }
 }
 
-async function fetchLatestManifest(): Promise<LatestApk | null> {
+async function fetchLatestManifest(signal?: AbortSignal): Promise<LatestApk | null> {
   if (typeof document === 'undefined') {
     return null
   }
@@ -71,7 +73,7 @@ async function fetchLatestManifest(): Promise<LatestApk | null> {
   try {
     const url = new URL('android-release.json', document.baseURI)
     url.searchParams.set('t', String(Date.now()))
-    const response = await fetch(url, { cache: 'no-store' })
+    const response = await fetch(url, { cache: 'no-store', signal })
     return response.ok ? parseLatestApk(await response.json()) : null
   } catch {
     return null

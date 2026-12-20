@@ -12,8 +12,8 @@ export function pendingRecoveryUploads(copies: RecoverySnapshot[], remote: Recov
   const known = new Map(remote.map(copy => [copy.id, copy]))
   return copies.filter(copy => {
     const existing = known.get(copy.id)
-    return !existing || existing.hash !== copy.hash ||
-      (isProtectedRecoveryCopy(copy) && !isProtectedRecoveryCopy(existing))
+    // An existing ID with different bytes must be inspected, never upserted over.
+    return !existing || (existing.hash === copy.hash && isProtectedRecoveryCopy(copy) && !isProtectedRecoveryCopy(existing))
   })
 }
 

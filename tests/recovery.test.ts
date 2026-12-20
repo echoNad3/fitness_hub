@@ -202,3 +202,23 @@ test('a backwards phone clock cannot rotate away the backup being created', () =
   assert.equal(store.copies.length, 20)
   assert.equal(store.deletedIds.includes('copy-1'), true)
 })
+
+test('protection wins over a delayed rolling copy and never crosses owner boundaries', () => {
+  const local = { ...createRecoverySnapshot({ sessions: [] }, 'automatic', { id: 'keep', now: 1 }), owner: 'A' }
+  const pinned = { ...local, retention: 'protected' as const }
+  for (const [first, second] of [[local, pinned], [pinned, local]]) {
+    assert.equal(mergeRecoverySnapshots([first], [second], []).copies[0].retention, 'protected')
+  }
+  assert.equal(mergeRecoverySnapshots([local], [pinned], ['keep']).copies.length, 0)
+  let store = emptyRecoveryStore()
+  for (const owner of ['A', 'B', undefined]) {
+    for (let n = 0; n < 4; n++) {
+      const copy = createRecoverySnapshot({ sessions: [n] }, 'automatic', { id: String(owner) + n, now: n + 1 })
+      store = addRecoverySnapshot(store, { ...copy, owner }).store
+    }
+    assert.equal(store.copies.filter(copy => copy.owner === owner).length, 3)
+  }
+  assert.equal(store.copies.length, 9)
+  const deleted = deleteRecoverySnapshot(store, 'A3', 'A')
+  assert.deepEqual(deleted.pendingDeletes, { A3: 'A' })
+})

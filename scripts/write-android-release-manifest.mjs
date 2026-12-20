@@ -32,7 +32,7 @@ for (let attempt = 0; attempt < 6; attempt += 1) {
   build = match ? Number(match[1]) : NaN
   publishedAt = typeof release.published_at === 'string' ? Date.parse(release.published_at) : NaN
 
-  if (!expectedBuild || build === expectedBuild) {
+  if (!expectedBuild || build >= expectedBuild) {
     break
   }
   await new Promise((resolve) => setTimeout(resolve, 2000))
@@ -41,7 +41,7 @@ for (let attempt = 0; attempt < 6; attempt += 1) {
 if (!Number.isInteger(build) || build <= 0 || !Number.isFinite(publishedAt)) {
   throw new Error('Latest Android release metadata is malformed.')
 }
-if (expectedBuild && build !== expectedBuild) {
+if (expectedBuild && build < expectedBuild) {
   throw new Error(`Expected Android build ${expectedBuild}, but latest release is build ${build}.`)
 }
 

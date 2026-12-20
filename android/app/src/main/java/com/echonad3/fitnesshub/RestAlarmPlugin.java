@@ -27,6 +27,7 @@ import com.getcapacitor.annotation.PermissionCallback;
 )
 public class RestAlarmPlugin extends Plugin {
 
+    private volatile long requestedAt;
     private static final int REQUEST_CODE = 9101;
 
     /**
@@ -68,6 +69,7 @@ public class RestAlarmPlugin extends Plugin {
             return;
         }
 
+        requestedAt = triggerAtValue;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 getPermissionState("notifications") != PermissionState.GRANTED) {
             requestPermissionForAlias("notifications", call, "schedulePermissionCallback");
@@ -87,7 +89,15 @@ public class RestAlarmPlugin extends Plugin {
         scheduleAlarm(call, triggerAtValue);
     }
 
-    private void scheduleAlarm(PluginCall call, long triggerAt) {
+    private synchronized void scheduleAlarm(PluginCall call, long triggerAt) {
+        // A permission sheet can outlive a short rest, or an active timer can be cancelled.
+        if (requestedAt != triggerAt || triggerAt <= System.currentTimeMillis()) {
+            JSObject skipped = new JSObject();
+            skipped.put("scheduled", false);
+            skipped.put("skipped", true);
+            call.resolve(skipped);
+            return;
+        }
 
         Context context = getContext();
         AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
@@ -123,7 +133,8 @@ public class RestAlarmPlugin extends Plugin {
     }
 
     @PluginMethod
-    public void cancel(PluginCall call) {
+    public synchronized void cancel(PluginCall call) {
+        requestedAt = 0;
         Context context = getContext();
         AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
         if (alarmManager != null) {

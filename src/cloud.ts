@@ -1,6 +1,6 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL, isCloudConfigured } from './cloudConfig'
-import { saveNewestCloudState } from './cloudWrite'
+import { saveObservedCloudState } from './cloudWrite'
 import { isProtectedRecoveryCopy, type RecoverySnapshot } from './recovery'
 import { timedCloudFetch } from './cloudRequests'
 import { getStored, removeStored, setStored } from './storage'
@@ -55,45 +55,27 @@ export async function loadCloudState(userId: string): Promise<CloudState | null>
   return data ? { data: data.data, updatedAt: data.updated_at } : null
 }
 
-export async function saveCloudState(userId: string, data: unknown, updatedAt: number) {
+export async function saveCloudState(userId: string, data: unknown, updatedAt: number, observed: string | null) {
   const timestamp = new Date(updatedAt).toISOString()
   const client = requireClient()
 
-  await saveNewestCloudState(
-    {
-      updateIfOlder: async () => {
-        const { data: updated, error } = await client
-          .from('app_state')
-          .update({ data, updated_at: timestamp })
-          .eq('user_id', userId)
-          .lt('updated_at', timestamp)
-          .select('updated_at')
-          .maybeSingle()
-        if (error) throw new Error(error.message)
-        return updated !== null
-      },
-      insert: async () => {
-        const { error } = await client
-          .from('app_state')
-          .insert({ user_id: userId, data, updated_at: timestamp })
-        if (!error) return 'inserted'
-        if (error.code === '23505') return 'conflict'
-        throw new Error(error.message)
-      },
-      readUpdatedAt: async () => {
-        const { data: current, error } = await client
-          .from('app_state')
-          .select('updated_at')
-          .eq('user_id', userId)
-          .maybeSingle()
-        if (error) throw new Error(error.message)
-        if (!current) return null
-        const parsed = Date.parse(current.updated_at)
-        return Number.isFinite(parsed) ? parsed : null
-      },
+  // Match the exact version we inspected and backed up, including PostgreSQL microseconds.
+  await saveObservedCloudState({
+    insert: async () => {
+      const { error } = await client.from('app_state').insert({ user_id: userId, data, updated_at: timestamp })
+      if (error?.code === '23505') return false
+      if (error) throw new Error(error.message)
+      return true
     },
-    updatedAt,
-  )
+    update: async expected => {
+      const { data: updated, error } = await client.from('app_state')
+        .update({ data, updated_at: timestamp })
+        .eq('user_id', userId).eq('updated_at', expected).lt('updated_at', timestamp)
+        .select('updated_at').maybeSingle()
+      if (error) throw new Error(error.message)
+      return Boolean(updated)
+    },
+  }, observed)
 }
 
 export type CloudRecoveryIndex = Pick<RecoverySnapshot, 'id' | 'createdAt' | 'reason' | 'hash' | 'retention'>
@@ -114,7 +96,7 @@ export async function loadCloudRecoveryIndex(userId: string): Promise<CloudRecov
       hash: row.data_hash, retention: row.retention ?? undefined,
     })))
     if (rows.length < RECOVERY_PAGE_SIZE) return result
-    cursor = rows.at(-1)!.id
+    cursor = rows[rows.length - 1].id
   }
 }
 
@@ -139,7 +121,7 @@ export async function loadCloudRecoverySnapshots(userId: string, ids: string[]):
   return result
 }
 
-export async function saveCloudRecoverySnapshots(userId: string, copies: RecoverySnapshot[]) {
+export async function saveCloudRecoverySnapshots(userId: string, copies: RecoverySnapshot[], stillCurrent = () => true) {
   if (copies.length === 0) return
   const rows = copies.map((copy) => ({
     user_id: userId,
@@ -151,6 +133,7 @@ export async function saveCloudRecoverySnapshots(userId: string, copies: Recover
     retention: isProtectedRecoveryCopy(copy) ? 'protected' : 'rolling',
   }))
   for (let start = 0; start < rows.length; start += RECOVERY_PAYLOAD_BATCH) {
+    if (!stillCurrent()) return
     const { error } = await requireClient()
       .from('app_recovery_snapshots')
       .upsert(rows.slice(start, start + RECOVERY_PAYLOAD_BATCH), { onConflict: 'user_id,id' })
@@ -158,9 +141,10 @@ export async function saveCloudRecoverySnapshots(userId: string, copies: Recover
   }
 }
 
-export async function deleteCloudRecoverySnapshots(userId: string, ids: string[]) {
+export async function deleteCloudRecoverySnapshots(userId: string, ids: string[], stillCurrent = () => true) {
   if (ids.length === 0) return
   for (let start = 0; start < ids.length; start += 100) {
+    if (!stillCurrent()) return
     const { error } = await requireClient()
       .from('app_recovery_snapshots')
       .delete()
@@ -186,14 +170,15 @@ export async function loadCloudRecoveryDeletedIds(userId: string): Promise<strin
     const rows = data ?? []
     result.push(...rows.flatMap((row) => (typeof row.id === 'string' ? [row.id] : [])))
     if (rows.length < RECOVERY_PAGE_SIZE) return result
-    cursor = rows.at(-1)!.id
+    cursor = rows[rows.length - 1].id
   }
 }
 
-export async function saveCloudRecoveryDeletedIds(userId: string, ids: string[]) {
+export async function saveCloudRecoveryDeletedIds(userId: string, ids: string[], stillCurrent = () => true) {
   if (ids.length === 0) return
   const deletedAt = new Date().toISOString()
   for (let start = 0; start < ids.length; start += 100) {
+    if (!stillCurrent()) return
     const { error } = await requireClient()
       .from('app_recovery_deletions')
       .upsert(

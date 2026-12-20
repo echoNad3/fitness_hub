@@ -67,6 +67,11 @@ create policy "Users delete their recovery copies"
 revoke all on public.app_recovery_snapshots from anon;
 grant select, insert, update, delete on public.app_recovery_snapshots to authenticated;
 
+-- UTF8 database. Cache the logical size independently of TOAST and compression.
+-- Adding the column backfills sizes without firing the retention trigger on existing copies.
+alter table public.app_recovery_snapshots
+  add column if not exists retention_bytes integer generated always as (octet_length(data::text)) stored;
+
 create or replace function public.trim_app_recovery_snapshots()
 returns trigger
 language plpgsql
@@ -77,19 +82,21 @@ begin
   -- Manual/legacy protected rows are never removed by automatic retention.
   -- Record every pruned id so an offline device cannot upload it again.
   with candidates as (
-    select id, reason, created_at, pg_column_size(data) as bytes,
-      row_number() over (partition by reason order by created_at desc, id asc) as reason_position
+    select id, reason, created_at, retention_bytes as bytes,
+      row_number() over (partition by reason order by created_at desc, id collate "C" asc) as reason_position
     from public.app_recovery_snapshots
     where user_id = new.user_id and reason <> 'manual'
       and (retention = 'rolling' or (retention is null and reason = 'automatic'))
   ), ranked as (
     select id,
-      row_number() over (order by created_at desc, id asc) as position,
-      sum(bytes) over (order by created_at desc, id asc) as total_bytes
+      row_number() over (order by created_at desc, id collate "C" asc) as position,
+      sum(bytes) over (order by created_at desc, id collate "C" asc) as total_bytes
     from candidates where reason <> 'automatic' or reason_position <= 3
   ), removed as (
     delete from public.app_recovery_snapshots
-    where user_id = new.user_id and id in (
+    where user_id = new.user_id and reason <> 'manual'
+      and (retention = 'rolling' or (retention is null and reason = 'automatic'))
+      and id in (
       select id from ranked where position > 20 or total_bytes > 20971520
       union all select id from candidates where reason = 'automatic' and reason_position > 3
     ) returning user_id, id
@@ -152,7 +159,8 @@ as $$
 begin
   if new.reason = 'manual' then
     new.retention := 'protected';
-  elsif tg_op = 'UPDATE' and old.retention = 'protected' then
+  elsif tg_op = 'UPDATE' and (old.retention = 'protected' or old.reason = 'manual'
+    or (old.retention is null and old.reason <> 'automatic')) then
     -- Older clients omit retention on upsert. They must not unpin a protected copy.
     new.retention := 'protected';
   end if;

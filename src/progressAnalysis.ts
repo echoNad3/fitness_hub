@@ -221,7 +221,7 @@ export function buildProgressSeries(
         if (value === null) continue
         const programId = session.programId ?? 'legacy'
         const exerciseId = `${programId}:${session.workoutId}:${variant.id}`
-        const current = series.get(exerciseId) ?? {
+        const current: ProgressSeries = {
           exerciseId,
           name: variant.name,
           category: variant.category,
@@ -229,7 +229,7 @@ export function buildProgressSeries(
           programName: session.programName ?? 'Current program',
           workoutId: session.workoutId,
           workoutName: session.workoutName ?? template.name ?? 'Workout',
-          points: [],
+          points: series.get(exerciseId)?.points ?? [],
         }
         current.points.push({
           sessionId: session.id,

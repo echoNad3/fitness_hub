@@ -4,7 +4,7 @@ import { muscleColor } from './workoutPresentation'
 
 const CHART_WIDTH = 320
 const CHART_HEIGHT = 224
-const PLOT_LEFT = 40
+const PLOT_LEFT = 57
 const PLOT_RIGHT = 310
 const PLOT_TOP = 12
 const PLOT_BOTTOM = 194
@@ -29,7 +29,7 @@ function buildChartDomain(values: number[]): ChartDomain {
   const padding = rawRange > 0 ? rawRange * 0.12 : rawMax > 0 ? Math.max(1.25, rawMax * 0.08) : 2.5
   const paddedMin = Math.max(0, rawMin - padding)
   const paddedMax = rawMax + padding
-  const step = niceStep((paddedMax - paddedMin) / 4)
+  const step = Math.max(0.01, Math.round(niceStep((paddedMax - paddedMin) / 4) * 100) / 100)
   const min = rawMin === 0 ? 0 : Math.floor(paddedMin / step) * step
   const max = Math.max(step, Math.ceil(paddedMax / step) * step)
   const ticks: number[] = []
@@ -40,9 +40,7 @@ function buildChartDomain(values: number[]): ChartDomain {
 }
 
 function formatAxisValue(value: number) {
-  if (value >= 100) return `${Math.round(value)}`
-  const rounded = Math.round(value * 10) / 10
-  return Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1)
+  return String(Math.round(value * 100) / 100)
 }
 
 function formatChartDate(timestamp: number, includeYear = false) {
@@ -56,10 +54,11 @@ function formatPointDate(timestamp: number) {
   return new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' }).format(timestamp)
 }
 
-function changeLabel(points: ProgressSeries['points']) {
-  const change = Math.round((points[points.length - 1].value - points[0].value) * 10) / 10
+function changeLabel(points: ProgressSeries['points'], metric: ProgressMetric) {
+  const scale = metric === 'load' ? 100 : 10
+  const change = Math.round(points[points.length - 1].value * scale) - Math.round(points[0].value * scale)
   if (change === 0) return 'No change'
-  return `${change > 0 ? '+' : '−'}${formatProgressValue(Math.abs(change))}`
+  return `${change > 0 ? '+' : '−'}${Math.abs(change) / scale} kg`
 }
 
 export function ProgressChart({ series, metric, onOpenWorkout }: {
@@ -100,12 +99,13 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
         ]
   const chartLabel = metric === 'load' ? 'Logged weight' : 'Estimated one rep max'
   const latest = series.points[series.points.length - 1]
+  const sameUnits = points.every(point => point.perHand === latest.perHand)
   const change = latest.value - series.points[0].value
   const doneCount = points.filter((point) => point.result === 'success').length
   const failedCount = points.length - doneCount
   const color = muscleColor(series.category)
   const path = series.points
-    .map((point, index) => `${index === 0 ? 'M' : 'L'} ${x(point.createdAt)} ${y(point.value)}`)
+    .map((point, index) => `${index === 0 || point.perHand !== points[index - 1].perHand ? 'M' : 'L'} ${x(point.createdAt)} ${y(point.value)}`)
     .join(' ')
 
   return (
@@ -159,10 +159,10 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
           <strong>{formatPointDate(latest.createdAt)}</strong>
           <span>{measureLabel(latest)} · <em className={latest.result === 'success' ? 'result-done' : 'result-failed'}>{latest.result === 'success' ? 'Done' : 'Failed'}</em></span>
         </span>
-        {points.length > 1 && <span className="progress-period-change">
+        {points.length > 1 && sameUnits && <span className="progress-period-change">
           <strong className={change > 0 ? 'up' : change < 0 ? 'down' : undefined}
-            aria-label={`Period change ${changeLabel(series.points)}`}>
-            {changeLabel(series.points)}
+            aria-label={`Period change ${changeLabel(series.points, metric)}`}>
+            {changeLabel(series.points, metric)}
           </strong>
         </span>}
         <span className="progress-picker-chevron progress-latest-chevron" aria-hidden="true" />

@@ -1,3 +1,5 @@
+import { cloneWorkoutData, parseWeight } from './workoutValues.ts'
+
 const CATEGORIES = new Set(['CHEST', 'BACK', 'SHOULDERS', 'BICEPS', 'TRICEPS', 'CORE', 'LEGS'])
 const PREVIOUS_RESULTS = new Set(['success', 'failure', 'missing'])
 const MAX_EXERCISE_NAME_LENGTH = 80
@@ -36,7 +38,7 @@ function isStringWithin(value: unknown, maxLength: number, allowEmpty = true) {
 }
 
 function isFiniteNonNegative(value: unknown) {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+  return typeof value === 'number' && parseWeight(value) !== null
 }
 
 function isPositiveInteger(value: unknown) {
@@ -69,6 +71,7 @@ function isVariant(value: unknown) {
     isValidCount(value.sets) &&
     isValidCount(value.reps) &&
     isFiniteNonNegative(value.weight) &&
+    (value.plannedWeight === undefined || isFiniteNonNegative(value.plannedWeight)) &&
     typeof value.perHand === 'boolean' &&
     typeof value.lastResult === 'string' &&
     PREVIOUS_RESULTS.has(value.lastResult) &&
@@ -118,6 +121,7 @@ function isWorkoutTemplate(value: unknown) {
     return false
   }
 
+  if (!value.groups.some(group => !group.hidden)) return false
   const groupIds = value.groups.map((group) => group.id as string)
   if (new Set(groupIds).size !== groupIds.length) {
     return false
@@ -184,7 +188,7 @@ function isWorkoutProgram(value: unknown, templateIds: ReadonlySet<string>) {
     !isNonEmptyString(value.id) ||
     !isStringWithin(value.name, MAX_WORKOUT_NAME_LENGTH, false) ||
     typeof value.createdAt !== 'number' ||
-    !Number.isFinite(value.createdAt) ||
+    !Number.isFinite(new Date(value.createdAt).getTime()) ||
     value.createdAt <= 0 ||
     !Array.isArray(value.workoutIds) ||
     value.workoutIds.length === 0 ||
@@ -219,7 +223,7 @@ export function repairTemplateLinks(value: unknown): unknown {
   if (!Array.isArray(value)) {
     return value
   }
-  const repaired = structuredClone(value)
+  const repaired = cloneWorkoutData(value)
   for (const template of repaired) {
     if (!isRecord(template) || !Array.isArray(template.groups)) {
       continue
@@ -269,7 +273,7 @@ function isSessionGroup(value: unknown) {
     return false
   }
 
-  return String(value.activeVariantId) in value.entries && Object.values(value.entries).every(isSessionExercise)
+  return Object.prototype.hasOwnProperty.call(value.entries, String(value.activeVariantId)) && Object.values(value.entries).every(isSessionExercise)
 }
 
 function isWorkoutSession(value: unknown) {
@@ -279,16 +283,16 @@ function isWorkoutSession(value: unknown) {
 
   return (
     typeof value.createdAt === 'number' &&
-    Number.isFinite(value.createdAt) &&
+    Number.isFinite(new Date(value.createdAt).getTime()) &&
     value.createdAt > 0 &&
     (value.finishedAt === undefined ||
       (typeof value.finishedAt === 'number' &&
-        Number.isFinite(value.finishedAt) &&
+        Number.isFinite(new Date(value.finishedAt).getTime()) &&
         value.finishedAt > value.createdAt)) &&
     (value.endedEarly === undefined ||
       (value.endedEarly === true &&
         typeof value.finishedAt === 'number' &&
-        Number.isFinite(value.finishedAt) &&
+        Number.isFinite(new Date(value.finishedAt).getTime()) &&
         value.finishedAt > value.createdAt)) &&
     (value.programId === undefined || isNonEmptyString(value.programId)) &&
     (value.programName === undefined || isStringWithin(value.programName, MAX_WORKOUT_NAME_LENGTH, false)) &&
@@ -344,6 +348,7 @@ export function isValidBackup(value: unknown) {
   }
 
   const templatesValid = value.templates === undefined || isValidTemplates(value.templates)
+  if (value.programs === undefined && Array.isArray(value.templates) && value.templates.length > MAX_PROGRAM_DAYS) return false
   const programsValid =
     value.programs === undefined ||
     (isValidPrograms(value.programs, value.templates) &&
@@ -351,10 +356,42 @@ export function isValidBackup(value: unknown) {
       (value.programs as Array<{ id: string }>).some((program) => program.id === value.activeProgramId))
   const templateIds = isValidTemplates(value.templates)
     ? new Set((value.templates as Array<{ id: string }>).map((template) => template.id))
-    : new Set<string>()
+    : new Set(value.templates === undefined ? ['workout-a', 'workout-b'] : [])
   const sessionsResolvable = (value.sessions as Array<{ workoutId: string; workoutSnapshot?: unknown }>).every(
     (session) => session.workoutSnapshot !== undefined || templateIds.has(session.workoutId),
   )
+
+  if (!templatesValid || !programsValid || !sessionsResolvable) return false
+  type Template = { id: string; groups: Array<{ id: string; variants: Array<{ id: string }> }> }
+  const sessions = value.sessions as Array<{
+    id: string; workoutId: string; finishedAt?: number; programId?: string; workoutSnapshot?: Template
+    groupEntries: Record<string, { activeVariantId: string; entries: Record<string, unknown> }>
+  }>
+  const templates = value.templates as Template[] | undefined
+  for (const session of sessions) {
+    const source = session.workoutSnapshot ?? templates?.find(template => template.id === session.workoutId)
+    // Legacy edits can leave entries for a removed group or no entry for a new one.
+    // Where a group is known, its recorded exercises must resolve in that group.
+    for (const group of source?.groups ?? []) {
+      const entry = session.groupEntries[group.id]
+      if (!entry || !Object.prototype.hasOwnProperty.call(session.groupEntries, group.id)) continue
+      if (Object.keys(entry.entries).some(id => !group.variants.some(variant => variant.id === id))) return false
+    }
+  }
+  if (templates) {
+    const groups = new Map(templates.flatMap(t => t.groups.map(g => [g.id, g] as const)))
+    if (isRecord(value.variantPrefs) && Object.entries(value.variantPrefs).some(([groupId, variantId]) =>
+      !groups.get(groupId)?.variants.some(variant => variant.id === variantId))) return false
+    const programs = value.programs as {id: string; workoutIds: string[]}[] | undefined
+    const owner = new Map(programs?.flatMap(p => p.workoutIds.map(id => [id, p.id] as const)))
+    if (sessions.some(session => !session.workoutSnapshot && session.programId && programs &&
+      owner.get(session.workoutId) !== session.programId)) return false
+  }
+  if (isRecord(value.currentSessionByWorkout)) {
+    const entries = Object.entries(value.currentSessionByWorkout)
+    if (entries.length > 1 || entries.some(([workoutId, sessionId]) => !templateIds.has(workoutId) ||
+      !sessions.some(s => s.id === sessionId && s.workoutId === workoutId && s.finishedAt === undefined))) return false
+  }
 
   return (
     templatesValid &&

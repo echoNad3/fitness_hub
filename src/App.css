@@ -78,12 +78,8 @@ h2 {
 }
 
 .storage-warning {
-  position: fixed;
-  z-index: 30;
-  top: calc(var(--space-3) + env(safe-area-inset-top));
-  left: 50%;
   width: min(calc(100% - 28px), 432px);
-  margin: 0;
+  margin: calc(var(--space-3) + env(safe-area-inset-top)) auto var(--space-2);
   padding: var(--space-3) var(--space-4);
   color: var(--text);
   font-size: var(--fs-meta);
@@ -94,7 +90,6 @@ h2 {
   border: 1px solid var(--danger);
   border-radius: var(--radius-control);
   box-shadow: var(--shadow);
-  transform: translateX(-50%);
 }
 
 /* Dialogs — weight / name / setup / target / previous result */
@@ -134,6 +129,8 @@ h2 {
 }
 
 .dialog {
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
   width: min(100%, 350px);
   max-height: calc(100dvh - 32px);
   padding: 16px;
@@ -177,7 +174,7 @@ h2 {
 
 .dialog-actions {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 7px;
 }
 
@@ -198,6 +195,8 @@ h2 {
 }
 
 .choice {
+  min-width: 0;
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -215,6 +214,14 @@ h2 {
     transform 120ms ease,
     border-color 120ms ease,
     background-color 120ms ease;
+}
+
+.copy-summary {
+  display: block;
+  margin-top: var(--space-1);
+  font-size: var(--fs-meta);
+  line-height: 1.4;
+  color: var(--muted);
 }
 
 .choice > svg {

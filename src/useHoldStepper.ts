@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
+import type { MouseEvent as ReactMouseEvent } from 'react'
 import { haptics } from './haptics'
 
 type HoldAction = () => boolean
@@ -38,11 +38,10 @@ export function useHoldStepper() {
     onPointerUp: finish,
     onPointerLeave: stop,
     onPointerCancel: stop,
-    onKeyDown: (event: ReactKeyboardEvent<HTMLButtonElement>) => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault()
-        if (action()) void haptics.selection()
-      }
+    // Native buttons synthesize one detail=0 click for keyboard and assistive activation.
+    // A real pointer already applied its tap or hold on release.
+    onClick: (event: ReactMouseEvent<HTMLButtonElement>) => {
+      if (event.detail === 0 && action()) void haptics.selection()
     },
   })
 

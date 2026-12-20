@@ -15,6 +15,13 @@ let currentStore: RecoveryStore | null = null
 let legacyOnly = false
 let records = new Map<string, StoredCopy>()
 let lastDeletedIds = ''
+let storeRevision = 0
+let damaged = 0
+const unreadable = new Set<string>()
+let loading: Promise<void> = Promise.resolve()
+export function recoveryReady() { return loading }
+export function getInitializedRecoveryStore() { return currentStore }
+export function quarantinedIds() { return unreadable }
 let issue: 'full' | 'unavailable' | null = null
 
 function recordIssue(error: unknown) {
@@ -22,7 +29,7 @@ function recordIssue(error: unknown) {
 }
 
 function signature(copy: RecoverySnapshot) {
-  return JSON.stringify([copy.id, copy.createdAt, copy.reason, copy.hash, copy.retention])
+  return JSON.stringify([copy.id, copy.createdAt, copy.reason, copy.hash, copy.retention, copy.owner])
 }
 
 async function encode(copy: RecoverySnapshot): Promise<StoredCopy> {
@@ -57,34 +64,46 @@ async function writeStore(store: RecoveryStore, clearLegacy = false) {
   const changed: StoredCopy[] = []
   // Compress before opening the transaction: awaiting inside it can close it.
   for (const copy of store.copies) {
+    if (unreadable.has(copy.id)) throw new Error('A damaged copy must be recovered first.')
     const existing = records.get(copy.id)
     const record = existing && existing.signature === signature(copy) ? existing : await encode(copy)
     nextRecords.set(copy.id, record)
     if (record !== existing) changed.push(record)
   }
-  const deleted = [...records.keys()].filter(id => !nextRecords.has(id))
-  const deletedIds = JSON.stringify(store.deletedIds)
+  const deleted = [...records.keys()].filter(id => !nextRecords.has(id) && !unreadable.has(id))
+  const deletedIds = JSON.stringify([store.deletedIds, store.pendingDeletes ?? {}])
   if (!clearLegacy && !changed.length && !deleted.length && deletedIds === lastDeletedIds) return
   const transaction = database!.transaction(clearLegacy ? [COPIES, META, LEGACY_STORE] : [COPIES, META], 'readwrite', { durability: 'strict' })
   const completed = commit(transaction)
   try {
-    const copies = transaction.objectStore(COPIES)
-    for (const id of deleted) copies.delete(id)
-    for (const record of changed) copies.put(record)
-    transaction.objectStore(META).put(store.deletedIds, 'deletedIds')
-    if (clearLegacy) transaction.objectStore(LEGACY_STORE).delete('store')
+    const meta = transaction.objectStore(META)
+    const previous = meta.get('revision')
+    previous.onsuccess = () => {
+      if ((previous.result ?? 0) !== storeRevision) { transaction.abort(); return }
+      const copies = transaction.objectStore(COPIES)
+      for (const id of deleted) copies.delete(id)
+      for (const record of changed) copies.put(record)
+      meta.put(store.deletedIds, 'deletedIds')
+      meta.put(store.pendingDeletes ?? {}, 'pendingDeletes')
+      meta.put(storeRevision + 1, 'revision')
+      if (clearLegacy) transaction.objectStore(LEGACY_STORE).delete('store')
+    }
   } catch (error) {
     transaction.abort()
     await completed.catch(() => undefined)
     throw error
   }
   await completed
+  storeRevision++
   records = nextRecords
   lastDeletedIds = deletedIds
 }
 
 // Read/migrate before App or auth starts. Old copies survive until the replacement commits.
-export async function initializeRecoveryStorage(merge: (current: string, legacy: string) => string) {
+export async function initializeRecoveryStorage(
+  valid: (copy: unknown) => copy is RecoverySnapshot,
+  merge: (copies: RecoverySnapshot[], deleted: string[]) => RecoveryStore,
+) {
   initialRaw = getStored(LEGACY_RECOVERY_KEY)
   legacyOnly = typeof indexedDB === 'undefined'
   if (legacyOnly) return
@@ -117,21 +136,64 @@ export async function initializeRecoveryStorage(merge: (current: string, legacy:
     const completed = commit(transaction)
     const copiesRequest = transaction.objectStore(COPIES).getAll()
     const deletedRequest = transaction.objectStore(META).get('deletedIds')
+    const pending = transaction.objectStore(META).get('pendingDeletes')
+    const revision = transaction.objectStore(META).get('revision')
     const legacyRequest = transaction.objectStore(LEGACY_STORE).get('store')
     await completed
     records = new Map((copiesRequest.result as StoredCopy[]).map(record => [record.id, record]))
-    const copies = await Promise.all([...records.values()].map(decode))
-    const deletedIds = Array.isArray(deletedRequest.result) ? deletedRequest.result as string[] : []
-    lastDeletedIds = JSON.stringify(deletedIds)
-    let raw = JSON.stringify({ copies, deletedIds })
-    if (typeof legacyRequest.result === 'string') raw = merge(raw, legacyRequest.result)
-    if (initialRaw !== null) raw = merge(raw, initialRaw)
-    // Validate decoded payloads and retain tombstones for rotated copies.
-    raw = merge(raw, JSON.stringify({ copies: [], deletedIds: [] }))
-    await writeStore(JSON.parse(raw) as RecoveryStore, true)
-    currentStore = JSON.parse(raw) as RecoveryStore
-    initialRaw = null
-    removeStored(LEGACY_RECOVERY_KEY)
+    storeRevision = revision.result ?? 0
+    const load = async () => {
+      const copies: RecoverySnapshot[] = []
+      const deletedIds = Array.isArray(deletedRequest.result) ? deletedRequest.result as string[] : []
+      lastDeletedIds = JSON.stringify([deletedIds, pending.result ?? {}])
+      // A broken payload must never prevent access to the other copies. Leave its bytes in place.
+      const values = [...records.values()]
+      for (let i = 0; i < values.length; i += 4) {
+        const batch = await Promise.all(values.slice(i, i + 4).map(async record => {
+          try {
+            const copy = await decode(record)
+            if (copy.id === record.id && valid(copy)) return copy
+          } catch { /* kept in IndexedDB for repair */ }
+          unreadable.add(record.id)
+          damaged++
+        }))
+        for (const copy of batch) if (copy) copies.push(copy)
+        if (i + 4 < values.length) await new Promise(resolve => setTimeout(resolve, 0))
+      }
+      const original = initialRaw
+      const addLegacy = (source: unknown) => {
+        if (source == null) return true
+        const before = damaged
+        try {
+          const parsed = JSON.parse(String(source))
+          if (!Array.isArray(parsed.copies) || (parsed.deletedIds !== undefined && !Array.isArray(parsed.deletedIds))) throw Error()
+          for (const copy of parsed.copies) {
+            if (valid(copy)) copies.push({ ...copy, owner: undefined })
+            else damaged++
+          }
+          for (const id of parsed.deletedIds ?? []) {
+            if (typeof id === 'string') deletedIds.push(id)
+            else damaged++
+          }
+        } catch { damaged++ }
+        return damaged === before
+      }
+      const clearOld = addLegacy(legacyRequest.result)
+      const clearLocal = addLegacy(original)
+      currentStore = { ...merge(copies, deletedIds), pendingDeletes: pending.result ?? {} }
+      await writeStore(currentStore, clearOld && legacyRequest.result != null)
+      if (clearLocal && original !== null && getStored(LEGACY_RECOVERY_KEY) === original) removeStored(LEGACY_RECOVERY_KEY)
+      initialRaw = null
+    }
+    // Existing archives can inflate after the main screen paints. Legacy migration must free
+    // localStorage before the auth client tries to save anything.
+    if (initialRaw === null && legacyRequest.result == null && records.size > 8) {
+      loading = new Promise<void>(resolve => setTimeout(resolve, 0)).then(load).catch(error => {
+        recordIssue(error)
+        database?.close()
+        database = null
+      })
+    } else await load()
   } catch (error) {
     recordIssue(error)
     database?.close()
@@ -159,8 +221,9 @@ export async function persistRecoveryStoreValue(store: RecoveryStore) {
 
 export function recoveryStorageUsage() {
   return {
+    damaged,
     available: database !== null || legacyOnly,
     issue,
-    bytes: [...records.values()].reduce((total, record) => total + record.payload.size, 0),
+    bytes: [...records.values()].reduce((total, record) => total + (record.payload instanceof Blob ? record.payload.size : 0), 0),
   }
 }

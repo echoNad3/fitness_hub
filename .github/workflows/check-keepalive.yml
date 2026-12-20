@@ -1,0 +1,33 @@
+name: Check Supabase activity gaps
+
+on:
+  schedule:
+    - cron: '17 */2 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/check-keepalive.yml'
+
+permissions:
+  actions: read
+
+concurrency:
+  group: check-supabase-activity
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check last successful database read
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/keepalive.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].updated_at // empty')"
+          if [[ -z "$last" ]] || (( $(date +%s) - $(date -d "$last" +%s) > 43200 )); then
+            echo "::error::No successful Supabase keepalive in 12 hours. Last success $last"
+            exit 1
+          fi
+          echo "Last successful Supabase read $last"

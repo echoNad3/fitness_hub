@@ -1,7 +1,7 @@
 import { Component, type ReactNode } from 'react'
 import { hideLaunchScreen } from './launchScreen'
 
-type Props = { children: ReactNode }
+type Props = { children: ReactNode; fallback?: ReactNode }
 type State = { failed: boolean }
 
 // Catches render/lifecycle errors so an unexpected throw shows a recovery screen instead of a
@@ -14,6 +14,7 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch() {
+    if (this.props.fallback) return
     // The native splash is held until App mounts; if App crashed instead, drop the splash so the
     // reload screen below is visible.
     void hideLaunchScreen()
@@ -24,6 +25,7 @@ export class ErrorBoundary extends Component<Props, State> {
       return this.props.children
     }
 
+    if (this.props.fallback) return this.props.fallback
     return (
       <div
         role="alert"
@@ -40,7 +42,7 @@ export class ErrorBoundary extends Component<Props, State> {
       >
         <strong style={{ fontSize: 'var(--fs-heading, 19px)', fontWeight: 'var(--fw-bold, 800)' }}>App error</strong>
         <span style={{ color: 'var(--muted)', fontSize: 'var(--fs-label)' }}>
-          Reload to continue. Saved data will stay on this device.
+          Your saved workouts are still here. If reloading fails, update Android System WebView and Chrome.
         </span>
         <button
           type="button"

@@ -14,6 +14,7 @@ test.describe('installed web updates', () => {
   let origin: string
   let version = 1
   let failWorker = false
+  let retireScripts = false
   let holdInstall: Promise<void> | undefined
   let releaseInstall: (() => void) | undefined
 
@@ -29,10 +30,16 @@ test.describe('installed web updates', () => {
           response.writeHead(503).end()
           return
         }
-        let body: string | Buffer = await readFile(join(output, file))
+        let body: string | Buffer = file === 'android-release.json'
+          ? JSON.stringify({ build: 79, publishedAt: 1_700_000_000_000 }) : await readFile(join(output, file.replace(/^assets\/v2-/, 'assets/')))
         if (file === 'sw.js') {
           const source = body.toString()
           body = source.replace(/(["']?url["']?\s*:\s*["']index\.html["']\s*,\s*["']?revision["']?\s*:\s*["'])[^"']+/, `$1web-${version}`)
+          if (retireScripts && version > 1) {
+            // The new deploy retires the previous JS URLs. The old tab must still
+            // open previously unused screens without downloading any of them.
+            body = body.replace(/assets\/[\w.-]+\.js/g, url => url.replace('assets/', 'assets/v2-'))
+          }
           if (body === source) throw new Error('The generated worker has no index precache entry')
         } else if (file === 'index.html') {
           const pageVersion = version
@@ -62,8 +69,10 @@ test.describe('installed web updates', () => {
   test.afterAll(async () => {
     releaseInstall?.()
     if (server) {
-      server.closeAllConnections()
-      await new Promise<void>((resolve) => server.close(() => resolve()))
+      await new Promise<void>(resolve => {
+        server.close(() => resolve())
+        server.closeAllConnections()
+      })
     }
     if (output) {
       const target = await realpath(output)
@@ -77,11 +86,15 @@ test.describe('installed web updates', () => {
   test.beforeEach(async ({ page }) => {
     version = 1
     failWorker = false
+    retireScripts = false
     holdInstall = undefined
     releaseInstall = undefined
     await page.goto(origin)
     await page.evaluate(async () => { await navigator.serviceWorker.ready })
-    await expect.poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller))).toBe(true)
+    await expect.poll(() => page.evaluate(async () => {
+      const registration = await navigator.serviceWorker.getRegistration()
+      return registration?.scope === document.baseURI && registration.active === navigator.serviceWorker.controller
+    })).toBe(true)
     // The installed-app scenario starts with a page actually served by the old worker.
     await page.reload()
     await expect(page.getByRole('heading', { name: 'Fitness Hub' })).toBeVisible()
@@ -218,6 +231,30 @@ test.describe('installed web updates', () => {
     await page.getByRole('button', { name: 'Back', exact: true }).click()
     await pull(page)
     await expect(webVersion(page)).toHaveAttribute('content', '2')
+  })
+
+  test('a background update keeps Edit and Progress usable offline on the old page', async ({ page, context }) => {
+    await markPage(page)
+    await page.getByRole('button', { name: /Start workout/ }).click()
+    await page.getByRole('button', { name: /Up next Workout A/ }).click()
+    retireScripts = true
+    version = 2
+    await page.evaluate(async () => {
+      const changed = new Promise<void>(resolve => navigator.serviceWorker.addEventListener(
+        'controllerchange', () => resolve(), { once: true }))
+      await (await navigator.serviceWorker.ready).update()
+      await changed
+    })
+    await context.setOffline(true)
+    try {
+      await page.getByRole('button', { name: 'Edit workout' }).click()
+      await expect(page.getByRole('textbox', { name: 'Note' })).toBeVisible()
+      await page.getByRole('button', { name: 'Discard changes' }).click()
+      await page.getByRole('button', { name: 'Back', exact: true }).click()
+      await page.getByRole('button', { name: /Progress Stats/ }).click()
+      await expect(page.getByRole('heading', { name: 'Progress' })).toBeVisible()
+      await expect(samePage(page)).toHaveAttribute('data-same-page', 'yes')
+    } finally { await context.setOffline(false) }
   })
 
   test('offline and failed checks leave the existing app usable', async ({ page, context }) => {

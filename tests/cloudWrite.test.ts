@@ -1,55 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {
-  CloudWriteConflictError,
-  saveNewestCloudState,
-  type CloudInsertResult,
-} from '../src/cloudWrite.ts'
+import { CloudWriteConflictError, saveObservedCloudState } from '../src/cloudWrite.ts'
 
-function writer(options: {
-  updates: boolean[]
-  insert: CloudInsertResult
-  remoteUpdatedAt?: number | null
-}) {
-  let updateCalls = 0
-  let insertCalls = 0
-  let readCalls = 0
-  return {
-    adapter: {
-      updateIfOlder: async () => options.updates[updateCalls++] ?? false,
-      insert: async () => {
-        insertCalls += 1
-        return options.insert
-      },
-      readUpdatedAt: async () => {
-        readCalls += 1
-        return options.remoteUpdatedAt ?? null
-      },
-    },
-    calls: () => ({ updateCalls, insertCalls, readCalls }),
+const version = '2026-09-11T01:02:03.123456+00:00'
+for (const observed of [version, null]) {
+  for (const success of [true, false]) {
+    const operation = observed ? 'update' : 'insert'
+    test(`cloud ${operation} ${success ? 'commits once' : 'races require a fresh read before another write'}`, async () => {
+      const calls: string[] = []
+      const write = saveObservedCloudState({
+        update: async expected => { calls.push('update'); assert.equal(expected, version); return success },
+        insert: async () => { calls.push('insert'); return success },
+      }, observed)
+      if (success) await write
+      else await assert.rejects(write, CloudWriteConflictError)
+      assert.deepEqual(calls, [operation])
+    })
   }
 }
-
-test('an older cloud row is replaced through one atomic guarded update', async () => {
-  const fake = writer({ updates: [true], insert: 'conflict' })
-  await saveNewestCloudState(fake.adapter, 200)
-  assert.deepEqual(fake.calls(), { updateCalls: 1, insertCalls: 0, readCalls: 0 })
-})
-
-test('the first cloud row is inserted without an unconditional upsert', async () => {
-  const fake = writer({ updates: [false], insert: 'inserted' })
-  await saveNewestCloudState(fake.adapter, 200)
-  assert.deepEqual(fake.calls(), { updateCalls: 1, insertCalls: 1, readCalls: 0 })
-})
-
-test('an insert race retries the guarded update so the newer write wins', async () => {
-  const fake = writer({ updates: [false, true], insert: 'conflict' })
-  await saveNewestCloudState(fake.adapter, 200)
-  assert.deepEqual(fake.calls(), { updateCalls: 2, insertCalls: 1, readCalls: 0 })
-})
-
-test('a stale device cannot replace a newer cloud row', async () => {
-  const fake = writer({ updates: [false, false], insert: 'conflict', remoteUpdatedAt: 300 })
-  await assert.rejects(() => saveNewestCloudState(fake.adapter, 200), CloudWriteConflictError)
-  assert.deepEqual(fake.calls(), { updateCalls: 2, insertCalls: 1, readCalls: 1 })
-})

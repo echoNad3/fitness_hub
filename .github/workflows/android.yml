@@ -91,6 +91,9 @@ jobs:
   publish-debug-apk:
     runs-on: ubuntu-latest
     needs: build-debug-apk
+    concurrency:
+      group: publish-fitness-hub-android
+      cancel-in-progress: false
     permissions:
       actions: write
       contents: write
@@ -101,11 +104,26 @@ jobs:
           name: fitness-hub-debug-apk
           path: android-release
 
+      - name: Prevent an older build taking over the download link
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          [[ "$tag" =~ ^android-v([0-9]+)$ ]] || { echo "::error::Unexpected release tag"; exit 1; }
+          if (( GITHUB_RUN_NUMBER > BASH_REMATCH[1] )); then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Build $tag already supersedes or matches this run."
+          fi
+
       - name: Publish APK to a release (stable download link)
+        if: steps.latest.outputs.publish == 'true'
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           tag_name: android-v${{ github.run_number }}
           name: Android APK build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
           make_latest: true
           body_path: android-release/android-release-notes.md
           files: |
@@ -113,6 +131,7 @@ jobs:
             android-release/app-debug.apk.sha256
 
       - name: Refresh the deployed Android version metadata
+        if: steps.latest.outputs.publish == 'true'
         run: gh workflow run deploy.yml --repo "${GITHUB_REPOSITORY}" --ref main -f android_build=${{ github.run_number }}
         env:
           GH_TOKEN: ${{ github.token }}
