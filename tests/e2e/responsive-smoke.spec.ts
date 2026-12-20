@@ -494,6 +494,11 @@ test('numeric workout controls do not overlap and blank weight cannot erase a sa
   await page.getByRole('button', { name: 'Edit workout' }).click()
   const editor = page.locator('.ws-item.editing.open')
   await expect(editor.getByRole('spinbutton', { name: 'Sets', exact: true })).toBeVisible()
+  // The editor rises into place. Measuring during its fractional translation can make
+  // Chromium report a 48 px control as 47.99997 px, even though its layout never shrank.
+  await editor.evaluate(async element => {
+    await Promise.all(element.getAnimations().map(animation => animation.finished))
+  })
   const boxes = await editor.locator('.ws-editor-row button, .target-number').evaluateAll((controls) =>
     controls.map((control) => { const r = control.getBoundingClientRect(); return { x: r.x, y: r.y, right: r.right, bottom: r.bottom, width: r.width, height: r.height } }),
   )
