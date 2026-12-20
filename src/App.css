@@ -29,6 +29,27 @@
   --tap: 48px;
 }
 
+/* Keep scrolling content out from behind Android's transparent system bars. */
+#root::before,
+#root::after {
+  content: '';
+  position: fixed;
+  inset-inline: 0;
+  z-index: 11;
+  pointer-events: none;
+  background: var(--bg);
+}
+
+#root::before {
+  top: 0;
+  height: env(safe-area-inset-top);
+}
+
+#root::after {
+  bottom: 0;
+  height: env(safe-area-inset-bottom);
+}
+
 button:focus:not(:focus-visible) {
   outline: none;
 }
@@ -121,6 +142,7 @@ h2 {
   z-index: 20;
   padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
   display: grid;
+  grid-template-rows: minmax(0, 1fr);
   place-items: center;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -132,7 +154,7 @@ h2 {
   overflow-wrap: anywhere;
   grid-template-columns: minmax(0, 1fr);
   width: min(100%, 350px);
-  max-height: calc(100dvh - 32px);
+  max-height: 100%;
   padding: 16px;
   display: grid;
   gap: 12px;

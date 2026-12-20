@@ -1,4 +1,5 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, type Page } from '@playwright/test'
+import { test } from './phone'
 
 const browserErrors = new WeakMap<Page, string[]>()
 
@@ -913,6 +914,9 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   ])
   expect(summaryBox!.y).toBeLessThan(listBox!.y)
   expect((await page.locator('.progress-period').boundingBox())!.y).toBeLessThan(summaryBox!.y)
+  const heading = await page.locator('.page-head').boundingBox()
+  const period = await page.locator('.progress-period').boundingBox()
+  expect(period!.y - heading!.y - heading!.height).toBeCloseTo(12, 0)
   await expect(page.getByText('Workout summary', { exact: true })).toHaveCount(0)
   await expect(page.locator('.progress-program, .progress-summary select, .progress-card select')).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'All history' })).toHaveAttribute('aria-pressed', 'true')
@@ -1018,6 +1022,75 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await expect(page.locator('.ws-item.open .ws-name')).toHaveText('Incline Dumbbell Press')
   await expect(page.locator('.ws-item.open .ws-item-head')).toContainText('Failed')
   await expect(page.getByRole('button', { name: 'End workout early' })).toHaveCount(0)
+})
+
+test('short screens keep dialogs and the sticky period clear of system bars', async ({ page }, info) => {
+  const pixel = info.project.name === 'pixel-9-pro-xl'
+  const top = pixel ? 67 : 0
+  const bottom = pixel ? 24 : 0
+  await page.setViewportSize({ width: page.viewportSize()!.width, height: 400 })
+  await page.getByRole('button', { name: /Settings Backups/ }).click()
+  await page.getByRole('button', { name: /Recovery copies/ }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: 'Create copy now' }).click()
+  await expect(dialog.getByText('Manual copy')).toBeVisible()
+  await expect(dialog).toHaveCSS('overflow-y', 'auto')
+  const bounds = await dialog.boundingBox()
+  expect(bounds!.y).toBeGreaterThanOrEqual(Math.max(16, top))
+  expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(400 - Math.max(16, bottom))
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  await page.getByRole('button', { name: 'Back', exact: true }).click()
+  await page.setViewportSize({ width: page.viewportSize()!.width, height: 300 })
+  await page.getByRole('button', { name: /Progress Stats/ }).click()
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight))
+  await expect.poll(async () => (await page.locator('.progress-period').boundingBox())!.y).toBeCloseTo(top + 8, 0)
+})
+
+test('dragging a crowded chart always selects a visible dot in both measures', async ({ page }) => {
+  await page.evaluate(() => {
+    const now = Date.now()
+    const id = 'incline-db-chest-press'
+    const sessions = [110, 82, 61, 35, 34, 20, 1].map((days, index) => {
+      const createdAt = now - days * 86_400_000
+      const entry = { weight: index < 3 ? 32 : 38, reps: 8, perHand: true, result: index === 3 ? 'failure' : 'success' }
+      return {
+        id: 'dense-' + index, workoutId: 'workout-a', createdAt, finishedAt: createdAt + 3_600_000,
+        groupEntries: { [id]: { activeVariantId: id, entries: { [id]: entry } } },
+      }
+    })
+    localStorage.setItem('fitness-hub-v1', JSON.stringify({ sessions }))
+  })
+  await page.reload()
+  await page.getByRole('button', { name: /Progress Stats/ }).click()
+  await page.getByRole('button', { name: /Incline Dumbbell Press/ }).click()
+  const session = await page.context().newCDPSession(page)
+  for (const name of ['Logged weight', 'Estimated 1RM']) {
+    await page.getByRole('button', { name }).click()
+    const chart = page.locator('.progress-chart')
+    await expect(chart).toHaveAttribute('aria-label', /7 attempts: 6 done, 1 failed/)
+    const dots = chart.locator('.progress-point')
+    await expect(dots).toHaveCount(6)
+    // The path still contains the failed attempt one day before the next visible dot.
+    const target = await chart.locator('path').evaluate(path => {
+      const [x, y] = path.getAttribute('d')!.split(/\s*L\s*/)[3].split(' ').map(Number)
+      const point = new DOMPoint(x, y).matrixTransform((path as SVGPathElement).getScreenCTM()!)
+      return { x: point.x, y: point.y }
+    })
+    for (const dx of [-50, -20, 0]) {
+      await session.send('Input.dispatchTouchEvent', {
+        type: dx === -50 ? 'touchStart' : 'touchMove', touchPoints: [{ x: target.x + dx, y: target.y }],
+      })
+    }
+    await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    const cursor = chart.locator('.progress-selection')
+    await expect(cursor).toHaveCount(1)
+    expect(await cursor.getAttribute('x1')).toBe(await dots.nth(3).getAttribute('cx'))
+    const date = (await dots.nth(3).locator('title').textContent())!.split(' · ')[0]
+    await expect(page.locator('.progress-latest-main strong')).toHaveText(date)
+    await page.locator('.progress-attempts summary').click()
+    await expect(page.locator('.progress-attempt-list button')).toHaveCount(6)
+    await expect(page.locator('.progress-attempt-list .result-failed')).toHaveCount(1)
+  }
 })
 
 test('empty clicks and selections keep all 28 progress dots in place', async ({ page }) => {

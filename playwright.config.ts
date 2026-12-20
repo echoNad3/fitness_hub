@@ -16,7 +16,12 @@ export default defineConfig({
   },
   projects: [
     { name: 'narrow-phone', use: { viewport: { width: 360, height: 800 } } },
-    { name: 'pixel-9-pro-xl', use: { viewport: { width: 412, height: 915 } } },
+    { name: 'large-phone', use: { viewport: { width: 412, height: 915 } } },
+    {
+      name: 'pixel-9-pro-xl',
+      testMatch: /(?:responsive-smoke|workout-safety)\.spec\.ts$/,
+      use: { viewport: { width: 448, height: 997 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true },
+    },
   ],
   webServer: process.env.PLAYWRIGHT_EXTERNAL_SERVER ? undefined : {
     // Launch Vite directly so Playwright owns one process and can stop it cleanly on Windows.

@@ -1,4 +1,5 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, type Page } from '@playwright/test'
+import { test } from './phone'
 
 const account = '11111111-1111-4111-8111-111111111111'
 const api = 'https://jrsowjbxenkrmzzknnab.supabase.co/**'
@@ -340,7 +341,7 @@ test('a damaged account is never silently replaced', async ({ page }) => {
   expect(writes).toBe(0)
 })
 
-test('History resumes only the active workout and ending early locks it immediately', async ({ page }) => {
+test('History resumes only the active workout and ending early locks it immediately', async ({ page }, info) => {
   await start(page)
   await page.locator('.ws-item.open').getByRole('button', { name: 'Failed', exact: true }).click()
   await button(page, 'Back').click()
@@ -358,6 +359,12 @@ test('History resumes only the active workout and ending early locks it immediat
   await page.locator('.ws-item-head').nth(1).click()
   await expect(page.locator('.ws-item.open .ws-weight')).not.toBeVisible()
   await expect(button(page, 'Done')).toHaveCount(0)
+  await page.setViewportSize({ width: page.viewportSize()!.width, height: 440 })
+  const bottom = info.project.name === 'pixel-9-pro-xl' ? 24 : 0
+  await expect.poll(async () => page.evaluate(() => {
+    window.scrollTo(0, document.documentElement.scrollHeight)
+    return innerHeight - document.querySelector('.ws-item:last-child')!.getBoundingClientRect().bottom
+  })).toBeGreaterThan(bottom)
   await button(page, 'Back').click()
   await page.locator('.hist-open').click()
   await expect(button(page, 'View workout')).toBeVisible()

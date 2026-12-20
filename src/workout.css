@@ -16,14 +16,15 @@
     var(--bg);
 }
 
-.ws-screen.editing {
+.ws-screen.editing,
+.ws-screen.readonly {
   padding-bottom: calc(16px + env(safe-area-inset-bottom));
 }
 
 .ws-item,
 .ws-end-workout {
   scroll-margin-top: calc(var(--header-height, 0px) + var(--space-2));
-  scroll-margin-bottom: calc(var(--dock-height, 0px) + var(--space-2));
+  scroll-margin-bottom: calc(max(var(--dock-height, 0px), env(safe-area-inset-bottom)) + var(--space-2));
 }
 
 .ws-header {

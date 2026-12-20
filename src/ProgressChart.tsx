@@ -93,15 +93,13 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
         ]
   const chartLabel = metric === 'load' ? 'Logged weight' : 'Estimated one rep max'
   const latest = series.points[series.points.length - 1]
-  const selected = points.find(point => point.sessionId === selectedId) ?? latest
   const doneCount = points.filter((point) => point.result === 'success').length
   const failedCount = points.length - doneCount
   const path = series.points
     .map((point, index) => `${index === 0 || point.perHand !== points[index - 1].perHand ? 'M' : 'L'} ${x(point.createdAt)} ${y(point.value)}`)
     .join(' ')
 
-  // Selection never changes the plotted dots. For tight clusters prefer the more recent
-  // dot, keeping every attempt in the line, horizontal scrubbing and the list.
+  // Keep the full history in the line and list. Taps and drags share the visible dots.
   const dense = points.some((point, index) => index > 0 && x(point.createdAt) - x(points[index - 1].createdAt) < 11)
   const radius = points.length === 1 ? 5 : dense ? 2.6 : 3.5
   const gap = dense ? 7.5 : 11
@@ -120,6 +118,7 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
     if (!overlaps) markers.push(point)
   }
   markers.reverse()
+  const selected = markers.find(point => point.sessionId === selectedId) ?? latest
 
   const inspect = (event: PointerEvent<SVGSVGElement>, dragging: boolean) => {
     const rect = event.currentTarget.getBoundingClientRect()
@@ -133,7 +132,7 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
       if (distance(nearest) <= hitRadius) setSelectedId(nearest.sessionId)
       return
     }
-    const nearest = points.reduce((best, point) => {
+    const nearest = markers.reduce((best, point) => {
       const dx = Math.abs(x(point.createdAt) - px) - Math.abs(x(best.createdAt) - px)
       if (dx === 0) return distance(point) < distance(best) ? point : best
       return dx < 0 ? point : best

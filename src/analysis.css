@@ -35,10 +35,11 @@
 
 .progress-filters {
   position: sticky;
-  top: 0;
+  /* The page already clears the status bar. Only offset the filter when pinned. */
+  top: env(safe-area-inset-top);
   z-index: 2;
   margin-block: calc(-1 * var(--space-2));
-  padding-block: calc(var(--space-2) + env(safe-area-inset-top)) var(--space-2);
+  padding-block: var(--space-2);
   background: var(--bg);
 }
 
