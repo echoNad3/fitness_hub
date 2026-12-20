@@ -6,6 +6,7 @@ import {
   buildProgressStats, buildProgressSeries, PROGRESS_PERIODS, progressPeriodLabel, type ProgressPoint,
 } from './progressAnalysis'
 import { loadProgressPreferences, saveProgressPreferences, type ProgressPreferences } from './progressPreferences'
+import { CATEGORIES, categoryLabel, muscleColor } from './workoutPresentation'
 import { formatWorkoutDuration } from './timeFormat'
 
 type ProgressAnalysisScreenProps = {
@@ -14,23 +15,20 @@ type ProgressAnalysisScreenProps = {
   completedSessionIds: ReadonlySet<string>
   programs: ReadonlyArray<{ id: string; name: string }>
   activeProgramId: string
-  rangeOpen: boolean
-  onRangeChange: (open: boolean) => void
+  programOpen: boolean
+  onProgramChange: (open: boolean) => void
   exerciseId?: string
   onOpenExercise: (id: string, name: string) => void
   onOpenWorkout: (point: ProgressPoint) => void
   onBackToWorkout: () => void
 }
 
-type ProgressRangeDraft = Pick<ProgressPreferences, 'programId' | 'period'>
-
 export default function ProgressAnalysisScreen({
-  templates, sessions, completedSessionIds, programs, activeProgramId, rangeOpen, onRangeChange,
+  templates, sessions, completedSessionIds, programs, activeProgramId, programOpen, onProgramChange,
   exerciseId, onOpenExercise,
   onOpenWorkout, onBackToWorkout,
 }: ProgressAnalysisScreenProps) {
   const [view, setView] = useState(() => loadProgressPreferences(activeProgramId))
-  const [rangeDraft, setRangeDraft] = useState<ProgressRangeDraft | null>(null)
   const listScroll = useRef(0)
   const { metric, period } = view
   const historicalPrograms = sessions.reduce<Array<{ id: string; name: string }>>((items, session) => {
@@ -83,34 +81,10 @@ export default function ProgressAnalysisScreen({
     saveProgressPreferences(activeProgramId, { ...view, programId, exerciseId: exerciseId ?? view.exerciseId })
   }, [activeProgramId, view, programId, exerciseId])
 
-  useEffect(() => {
-    if (rangeOpen) setRangeDraft({ programId, period })
-    else setRangeDraft(null)
-  }, [rangeOpen, programId, period])
-
   const select = (patch: Partial<ProgressPreferences>) => {
     if (Object.entries(patch).every(([key, value]) => view[key as keyof ProgressPreferences] === value)) return
     setView((current) => ({ ...current, ...patch }))
     void haptics.selection()
-  }
-
-  const selectRange = (patch: Partial<ProgressRangeDraft>) => {
-    const current = rangeDraft ?? { programId, period }
-    if (Object.entries(patch).every(([key, value]) => current[key as keyof ProgressRangeDraft] === value)) return
-    setRangeDraft({ ...current, ...patch })
-    void haptics.selection()
-  }
-
-  const applyRange = () => {
-    const next = rangeDraft ?? { programId, period }
-    if (next.programId !== programId || next.period !== period) {
-      setView((current) => ({
-        ...current,
-        ...next,
-        exerciseId: next.programId === programId ? current.exerciseId : '',
-      }))
-    }
-    onRangeChange(false)
   }
 
   if (exerciseId) {
@@ -147,37 +121,26 @@ export default function ProgressAnalysisScreen({
 
   return (
     <>
-      {allLoads.length ? (
-        <section className="progress-list" aria-label="Exercise progress">
-          {allLoads.map(item => (
-            <button type="button" className="progress-row" key={item.exerciseId} onClick={() => {
-              listScroll.current = window.scrollY
-              onOpenExercise(item.exerciseId, item.name)
-            }}>
-              <span>
-                {item.name}
-                {(occurrences.get(item.name) ?? 0) > 1 && (
-                  <small>{item.workoutName}{programId === 'all' && ` · ${item.programName}`}</small>
-                )}
-              </span>
-              <TrendPreview points={byExercise.get(item.exerciseId)?.points ?? []} />
-            </button>
-          ))}
-        </section>
-      ) : (
-        <div className="progress-empty">
-          <strong>{emptyText}</strong>
-          {!hasAnyAttempts && <button className="progress-text-action" type="button" onClick={onBackToWorkout}>Go to Home</button>}
-        </div>
-      )}
-
-      <section className="progress-summary" aria-label="Workout summary">
-        <strong className="progress-section-title">Workout summary</strong>
-        <button className="progress-summary-trigger" type="button" aria-label={`Progress range: ${selectedProgramLabel}, ${periodLabel}`}
-          aria-haspopup="dialog" aria-expanded={rangeOpen} onClick={() => onRangeChange(true)}>
-          <span><strong>Program &amp; date range</strong><small>{selectedProgramLabel} · {periodLabel}</small></span>
+      {programOptions.length > 1 && (
+        <button className="progress-program" type="button" aria-label={`Program: ${selectedProgramLabel}`}
+          aria-haspopup="dialog" aria-expanded={programOpen} onClick={() => onProgramChange(true)}>
+          <span>{selectedProgramLabel}</span>
           <span className="progress-picker-chevron" aria-hidden="true" />
         </button>
+      )}
+
+      <div className="progress-filters">
+        <div className="ex-segment progress-period" role="group" aria-label="Progress time period">
+          {PROGRESS_PERIODS.map((item) => (
+            <button className={period === item.value ? 'sel' : undefined} key={item.value} type="button"
+              aria-label={item.ariaLabel} aria-pressed={period === item.value}
+              onClick={() => select({ period: item.value })}>
+              {item.label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <section className="progress-summary" aria-label="Workout summary">
         <div className="hist-stats" aria-label="Workout stats">
           <div className="hist-stat"><strong>{stats.total}</strong><span>Workouts</span></div>
           <div className="hist-stat"><strong className="good">{stats.completionRate}%</strong><span>Completed</span></div>
@@ -186,36 +149,59 @@ export default function ProgressAnalysisScreen({
         </div>
       </section>
 
-      {rangeOpen && (
-        <Dialog title="Progress range">
-          <div className="progress-range-options">
-            <section className="progress-range-section" aria-labelledby="progress-program-label">
-              <strong id="progress-program-label">Program</strong>
-              <div className="progress-picker-options">
-                {[{ id: 'all', name: 'All programs' }, ...programOptions].map((program) => (
-                  <button className={`progress-picker-option${program.id === (rangeDraft?.programId ?? programId) ? ' selected' : ''}`} type="button"
-                    key={program.id} aria-pressed={program.id === (rangeDraft?.programId ?? programId)}
-                    onClick={() => selectRange({ programId: program.id })}><span>{program.name}</span></button>
-                ))}
-              </div>
-            </section>
-            <section className="progress-range-section" aria-labelledby="progress-period-label">
-              <strong id="progress-period-label">Time period</strong>
-              <div className="ex-segment progress-period" role="group" aria-label="Progress time period">
-                {PROGRESS_PERIODS.map((item) => (
-                  <button className={(rangeDraft?.period ?? period) === item.value ? 'sel' : undefined} key={item.value} type="button"
-                    aria-label={item.ariaLabel} aria-pressed={(rangeDraft?.period ?? period) === item.value}
-                    onClick={() => selectRange({ period: item.value })}>
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-            </section>
+      {allLoads.length ? (
+        <section className="progress-list" aria-label="Exercise progress">
+          {CATEGORIES.map(category => {
+            const exercises = allLoads.filter(series => series.category === category)
+            if (!exercises.length) return null
+            return (
+              <section className="progress-group" key={category} aria-labelledby={`progress-${category}`}>
+                <h2 id={`progress-${category}`}>
+                  <span className="ws-dot" style={{ background: muscleColor(category) }} aria-hidden="true" />
+                  {categoryLabel(category)}
+                </h2>
+                <div className="progress-rows">
+                  {exercises.map(item => (
+                    <button type="button" className="progress-row" key={item.exerciseId} onClick={() => {
+                      listScroll.current = window.scrollY
+                      onOpenExercise(item.exerciseId, item.name)
+                    }}>
+                      <span>
+                        {item.name}
+                        {(occurrences.get(item.name) ?? 0) > 1 && (
+                          <small>{item.workoutName}{programId === 'all' && ` · ${item.programName}`}</small>
+                        )}
+                      </span>
+                      <TrendPreview points={byExercise.get(item.exerciseId)?.points ?? []} />
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )
+          })}
+        </section>
+      ) : (
+        <div className="progress-empty">
+          <strong>{emptyText}</strong>
+          {!hasAnyAttempts && <button className="progress-text-action" type="button" onClick={onBackToWorkout}>Go to Home</button>}
+        </div>
+      )}
+
+      {programOpen && (
+        <Dialog title="Program">
+          <div className="progress-picker-options">
+            {[{ id: 'all', name: 'All programs' }, ...programOptions].map((program) => (
+              <button className={`progress-picker-option${program.id === programId ? ' selected' : ''}`} type="button"
+                key={program.id} aria-pressed={program.id === programId}
+                onClick={() => {
+                  if (program.id !== programId) select({ programId: program.id, exerciseId: '' })
+                  onProgramChange(false)
+                }}>
+                <span>{program.name}</span>
+              </button>
+            ))}
           </div>
-          <div className="dialog-actions">
-            <button type="button" onClick={() => onRangeChange(false)}>Cancel</button>
-            <button className="primary-action" type="button" onClick={applyRange}>Apply</button>
-          </div>
+          <button type="button" className="choice-cancel" onClick={() => onProgramChange(false)}>Cancel</button>
         </Dialog>
       )}
     </>

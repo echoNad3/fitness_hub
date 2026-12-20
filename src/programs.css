@@ -34,31 +34,29 @@
   border-color: var(--accent-line);
 }
 
-.program-card-main,
-.program-workout-open > span,
-.program-overview-head > span {
+.program-card-main {
+  overflow-wrap: anywhere;
   min-width: 0;
   display: grid;
   gap: var(--space-1);
 }
 
 .program-card strong,
-.program-workout-open strong,
-.program-overview strong {
+.program-workout-row strong {
   font-size: var(--fs-body);
   font-weight: var(--fw-bold);
 }
 
 .program-card small,
-.program-workout-open small,
-.program-overview small {
+.program-workout-row small {
   color: var(--muted);
   font-size: var(--fs-meta);
   line-height: 1.35;
 }
 
 .program-card em,
-.program-overview-head em {
+.program-title em {
+  flex: none;
   padding: 4px 7px;
   color: var(--accent-text);
   background: var(--accent-soft);
@@ -69,8 +67,7 @@
   font-weight: var(--fw-bold);
 }
 
-.program-card > svg,
-.program-workout-rename > svg {
+.program-card > svg {
   color: var(--muted);
 }
 
@@ -88,30 +85,24 @@
   font-weight: var(--fw-bold);
 }
 
-.program-overview,
-.program-days {
-  padding: var(--space-4);
-  display: grid;
-  gap: var(--space-3);
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-card);
-}
-
-.program-overview-head {
+.program-title {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
 }
 
-.program-overview-actions {
+.program-title > span {
+  overflow-wrap: anywhere;
+}
+
+.program-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-2);
 }
 
-.program-overview-actions button {
+.program-actions button {
   min-height: var(--tap);
   color: var(--text);
   background: var(--surface-2);
@@ -121,11 +112,14 @@
   font-weight: var(--fw-semibold);
 }
 
-.program-overview-actions button:only-child {
+.program-actions button:only-child {
   grid-column: 1 / -1;
+  color: var(--accent-text);
+  background: transparent;
+  border-color: transparent;
 }
 
-.program-overview-actions .primary-action {
+.program-actions .primary-action {
   color: var(--white);
   background: var(--accent-action);
   border-color: var(--accent-action);
@@ -143,37 +137,34 @@
 
 .program-workout-row {
   grid-template-columns: minmax(0, 1fr) auto;
-  gap: 0;
-  padding: 0;
-  overflow: hidden;
 }
 
-.program-workout-open,
-.program-workout-rename {
-  min-height: 66px;
-  color: var(--text);
-  background: transparent;
-  border: 0;
-}
-
-.program-workout-open {
-  min-width: 0;
-  padding: var(--space-3) var(--space-4);
-  display: grid;
-  text-align: left;
-}
-
-.program-workout-open > span {
-  min-width: 0;
-  display: grid;
+.program-edit-label {
+  display: flex;
+  align-items: center;
   gap: var(--space-1);
+  color: var(--accent-text);
+  font-size: var(--fs-label);
+  font-weight: var(--fw-semibold);
 }
 
-.program-workout-rename {
-  width: 56px;
-  display: grid;
-  place-items: center;
-  color: var(--muted);
+.program-workout-editor .ws-header {
+  grid-template-columns: 64px minmax(0, 1fr) 64px;
+}
+
+.program-workout-editor .ws-back {
+  width: 100%;
+  font-size: var(--fs-label);
+  font-weight: var(--fw-semibold);
+}
+
+.program-workout-editor .ws-head-title strong {
+  white-space: normal;
+}
+
+.program-workout-editor .program-delete {
+  margin-top: var(--space-3);
+  width: 100%;
 }
 
 .program-delete {
@@ -191,11 +182,10 @@
 }
 
 .program-card:disabled,
-.program-workout-open:disabled,
-.program-workout-rename:disabled,
+.program-workout-row:disabled,
 .program-new:disabled,
 .program-delete:disabled,
-.program-overview-actions button:disabled,
+.program-actions button:disabled,
 .program-day-count button:disabled {
   cursor: default;
   opacity: 0.5;
@@ -204,21 +194,19 @@
 .program-card:not(:disabled):active,
 .program-new:not(:disabled):active,
 .program-delete:not(:disabled):active,
-.program-overview-actions button:not(:disabled):active {
+.program-actions button:not(:disabled):active {
   transform: scale(0.98);
 }
 
-.program-workout-open:not(:disabled):active,
-.program-workout-rename:not(:disabled):active {
+.program-workout-row:not(:disabled):active {
   background: var(--glass-05);
 }
 
 .program-card:focus-visible,
-.program-workout-open:focus-visible,
-.program-workout-rename:focus-visible,
+.program-workout-row:focus-visible,
 .program-new:focus-visible,
 .program-delete:focus-visible,
-.program-overview-actions button:focus-visible {
+.program-actions button:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
@@ -230,11 +218,10 @@
 
 @media (prefers-reduced-motion: reduce) {
   .program-card,
-  .program-workout-open,
-  .program-workout-rename,
+  .program-workout-row,
   .program-new,
   .program-delete,
-  .program-overview-actions button {
+  .program-actions button {
     transition: none;
   }
 }

@@ -195,22 +195,19 @@ test('haptics follow the app interaction policy', async ({ page }) => {
   await page.locator('.page-head').getByRole('button', { name: 'Back' }).click()
 
   await page.getByRole('button', { name: /Progress Stats and exercises/ }).click()
-  await page.getByRole('button', { name: /Progress range: Current program/ }).click()
-  const rangeDialog = page.getByRole('dialog', { name: 'Progress range' })
-  await rangeDialog.getByRole('button', { name: 'Current program' }).click()
+  await page.getByRole('button', { name: 'All history' }).click()
   expect(await hapticCalls(page)).toEqual([])
-
-  await rangeDialog.getByRole('button', { name: 'All programs' }).click()
+  await page.getByRole('button', { name: 'Last 3 months' }).click()
   expect(await hapticCalls(page)).toEqual([10])
-  await rangeDialog.getByRole('button', { name: 'Apply' }).click()
 
   await clearHapticCalls(page)
   await page.locator('.page-head').getByRole('button', { name: 'Back' }).click()
   await page.locator('.home-bottom-tiles .home-tile').filter({ hasText: 'Program' }).click()
   await page.getByRole('button', { name: /Current program 2 days Active/ }).click()
-  await page.locator('.program-day-count').getByRole('button', { name: '1', exact: true }).click()
+  await page.getByRole('button', { name: /Workout B .* Edit/ }).click()
+  await page.getByRole('button', { name: 'Remove workout' }).click()
   expect(await hapticCalls(page)).toEqual([])
-  await page.getByRole('dialog', { name: 'Change to 1 day?' }).getByRole('button', { name: 'Change days' }).click()
+  await page.getByRole('dialog', { name: 'Remove Workout B?' }).getByRole('button', { name: 'Remove' }).click()
   await expect.poll(() => hapticCalls(page)).toEqual([28])
 
   await page.locator('.page-head').getByRole('button', { name: 'Back' }).click()
@@ -351,15 +348,15 @@ test('home, dialogs, settings, and workout stay usable on phone layouts', async 
   expect(clippedTitles).toEqual([])
 
   await androidTile.click()
-  await expect(page.getByRole('dialog', { name: 'Android app' })).toBeVisible()
+  await expect(page.getByRole('dialog', { name: 'Android app' })).toContainText('Download Android app')
   await expectNoHorizontalOverflow(page)
   await page.getByRole('button', { name: 'Close', exact: true }).click()
 
   await page.getByRole('button', { name: /Settings Backups and other/ }).click()
   await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible()
   await expectNoHorizontalOverflow(page)
-  await expect(page.getByRole('button', { name: 'Export backup', exact: true })).toContainText('Save app data')
-  await expect(page.getByRole('button', { name: 'Import backup', exact: true })).toContainText('Replace app data')
+  await expect(page.getByRole('button', { name: 'Save backup file', exact: true })).toContainText('Programs and workout history')
+  await expect(page.getByRole('button', { name: 'Restore from file', exact: true })).toContainText('Replace app data')
 
   await page.getByRole('button', { name: /Recovery copies/ }).click()
   await expect(page.getByRole('dialog', { name: 'Recovery copies' })).toBeVisible()
@@ -397,8 +394,13 @@ test('home, dialogs, settings, and workout stay usable on phone layouts', async 
   await page.locator('.ws-item-head').nth(3).click()
   await page.locator('.ws-item.open .ws-guide').click()
   await attemptDialog.getByRole('button', { name: 'Done' }).click()
-  await expect(page.getByRole('button', { name: 'Apply', exact: true })).toHaveClass(/\bdone\b/)
-  await expect(page.getByRole('button', { name: 'Keep weight', exact: true })).toHaveClass(/\bfailed\b/)
+  const apply = page.getByRole('button', { name: 'Apply', exact: true })
+  await expect(apply).toBeDisabled()
+  await expect(page.getByRole('button', { name: 'Keep weight', exact: true })).not.toHaveClass(/\bfailed\b/)
+  await page.getByRole('button', { name: 'Increase amount' }).click()
+  await expect(apply).toBeEnabled()
+  await page.getByRole('button', { name: 'Decrease amount' }).click()
+  await expect(apply).toBeDisabled()
   await page.locator('.ws-item-head').first().click()
 
   await page.getByRole('button', { name: 'Edit workout' }).click()
@@ -434,7 +436,7 @@ test('JSON backups download and can be selected repeatedly before a confirmed im
   await page.getByRole('button', { name: /Settings Backups and other/ }).click()
 
   const downloadPromise = page.waitForEvent('download')
-  await page.getByRole('button', { name: /Export backup/ }).click()
+  await page.getByRole('button', { name: /Save backup file/ }).click()
   const download = await downloadPromise
   expect(download.suggestedFilename()).toMatch(/^fitness-hub-backup-\d{4}-\d{2}-\d{2}\.json$/)
   const downloadPath = await download.path()
@@ -450,7 +452,7 @@ test('JSON backups download and can be selected repeatedly before a confirmed im
   }
 
   const chooseFirst = page.waitForEvent('filechooser')
-  await page.getByRole('button', { name: /Import backup/ }).click()
+  await page.getByRole('button', { name: /Restore from file/ }).click()
   await (await chooseFirst).setFiles(backup)
   const firstPrompt = page.getByRole('dialog', { name: 'Import this backup?' })
   await expect(firstPrompt).toContainText('A protected copy is saved first.')
@@ -458,7 +460,7 @@ test('JSON backups download and can be selected repeatedly before a confirmed im
 
   // Selecting the same file again must still fire after a cancelled import.
   const chooseAgain = page.waitForEvent('filechooser')
-  await page.getByRole('button', { name: /Import backup/ }).click()
+  await page.getByRole('button', { name: /Restore from file/ }).click()
   await (await chooseAgain).setFiles(backup)
   await page.getByRole('dialog', { name: 'Import this backup?' }).getByRole('button', { name: 'Import' }).click()
   await expect(page.getByRole('dialog', { name: 'Import this backup?' })).toHaveCount(0)
@@ -545,7 +547,7 @@ test('workouts can end early or complete with clear return-home feedback', async
   await page.getByRole('dialog', { name: 'End workout early?' }).getByRole('button', { name: 'End workout' }).click()
   let earlySummary = page.getByRole('dialog', { name: 'Ended early' })
   await expect(earlySummary).toBeVisible()
-  await expect(earlySummary.locator('.workout-summary-copy > span').first()).toHaveText(/0\/\d+ done/)
+  await expect(earlySummary.locator('.workout-summary-copy > span').first()).toHaveText(/0\/\d+ logged/)
   const flagCenters = await earlySummary.locator('.workout-summary-icon svg').evaluate((icon) => {
     const iconBox = icon.getBoundingClientRect()
     const circleBox = icon.parentElement?.getBoundingClientRect()
@@ -598,7 +600,7 @@ test('workouts can end early or complete with clear return-home feedback', async
 
   await page.locator('.hist-card').first().getByRole('button').click()
   const endedEarlyOptions = page.getByRole('dialog', { name: 'Workout A' })
-  await expect(endedEarlyOptions.getByRole('button', { name: 'Open workout' })).toBeVisible()
+  await expect(endedEarlyOptions.getByRole('button', { name: 'View workout' })).toBeVisible()
   await expect(endedEarlyOptions.getByRole('button', { name: 'Resume workout' })).toHaveCount(0)
   await expect(endedEarlyOptions.getByRole('button', { name: 'Edit duration' })).toBeVisible()
   await page.getByRole('dialog', { name: 'Workout A' }).getByRole('button', { name: 'Cancel' }).click()
@@ -614,7 +616,7 @@ test('workouts can end early or complete with clear return-home feedback', async
 
   const completeSummary = page.getByRole('dialog', { name: 'Workout complete' })
   await expect(completeSummary).toBeVisible()
-  await expect(completeSummary.locator('.workout-summary-copy > span').first()).toHaveText(`${exerciseCount}/${exerciseCount} done`)
+  await expect(completeSummary.locator('.workout-summary-copy > span').first()).toHaveText(`${exerciseCount}/${exerciseCount} logged`)
   await expect(completeSummary.getByRole('button', { name: 'Edit duration' })).toContainText('1 min')
   await expect(completeSummary.locator('.workout-summary-burst')).toHaveCount(0)
   await expectNoHorizontalOverflow(page)
@@ -625,12 +627,12 @@ test('workouts can end early or complete with clear return-home feedback', async
   await completeSummary.getByRole('button', { name: 'Home' }).click()
 
   await page.getByRole('button', { name: /History 2 workouts/ }).click()
-  await expect(page.locator('.hist-chip.done')).toContainText('Completed')
+  await expect(page.locator('.hist-chip.done')).toHaveText('Completed')
   await expect(page.locator('.hist-chip.ended-early')).toContainText('Ended early')
   const completedCard = page.locator('.hist-card').filter({ has: page.locator('.hist-chip.done') })
   await completedCard.getByRole('button').click()
   const completedOptions = page.getByRole('dialog', { name: 'Workout B' })
-  await expect(completedOptions.getByRole('button', { name: 'Open workout' })).toBeVisible()
+  await expect(completedOptions.getByRole('button', { name: 'View workout' })).toBeVisible()
   await expect(completedOptions.getByRole('button', { name: 'Resume workout' })).toHaveCount(0)
   await expectNoHorizontalOverflow(page)
 })
@@ -647,32 +649,32 @@ test('programs can be built, edited, activated, and deleted safely', async ({ pa
   await newProgram.getByRole('button', { name: 'Create' }).click()
 
   await expect(page.getByRole('heading', { name: 'Three day' })).toBeVisible()
-  await expect(page.getByRole('button', { name: /Workout A 1 exercise/ })).toBeVisible()
-  await expect(page.getByRole('button', { name: /Workout B 1 exercise/ })).toBeVisible()
-  await expect(page.getByRole('button', { name: /Workout C 1 exercise/ })).toBeVisible()
-
-  await page.getByRole('button', { name: 'Rename Workout A' }).click()
-  const renameWorkout = page.getByRole('dialog', { name: 'Rename workout' })
-  await renameWorkout.getByRole('textbox', { name: 'Name' }).fill('Workout Push')
-  await renameWorkout.getByRole('button', { name: 'Save' }).click()
-  await expect(page.getByRole('button', { name: /Workout Push 1 exercise/ })).toBeVisible()
-
-  await page.getByRole('button', { name: /Workout Push 1 exercise/ }).click()
-  await expect(page.getByRole('region', { name: 'Workout Push exercises' })).toBeVisible()
-  await expect(page.getByRole('textbox', { name: 'Name' })).toHaveValue('')
-  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect(page.locator('.program-workout-row')).toHaveText(['Workout ASet up', 'Workout BSet up', 'Workout CSet up'])
+  await page.getByRole('button', { name: /Workout A Set up/ }).click()
+  await page.getByRole('textbox', { name: 'Workout name' }).fill('Workout Push')
+  const exerciseName = page.getByRole('textbox', { name: 'Name', exact: true })
+  await expect(exerciseName).toHaveValue('')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(page.getByText('Enter an exercise name.')).toBeVisible()
-  await page.getByRole('textbox', { name: 'Name' }).fill('Bench press')
-  await page.getByRole('button', { name: 'Save changes' }).click()
+  await exerciseName.fill('Bench press')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(page.getByRole('button', { name: /Workout Push 1 exercise Edit/ })).toBeVisible()
   await page.getByRole('button', { name: 'Use program' }).click()
 
   await page.getByRole('button', { name: 'Back', exact: true }).click()
   await expect(page.getByRole('button', { name: /Three day 3 days Active/ })).toBeVisible()
   await page.getByRole('button', { name: 'Back', exact: true }).click()
-  await expect(page.getByRole('button', { name: /Program Workout plan/ })).toBeVisible()
+  await expect(page.getByRole('button', { name: /Program Three day/ })).toBeVisible()
   await expect(page.getByRole('button', { name: /Start workout Up next · Workout Push/ })).toBeVisible()
-
-  await page.getByRole('button', { name: /Program Workout plan/ }).click()
+  await page.getByRole('button', { name: /Progress Stats/ }).click()
+  await page.getByRole('button', { name: 'Program: Three day' }).click()
+  const picker = page.getByRole('dialog', { name: 'Program' })
+  await expect(picker.locator('.progress-picker-option.selected')).toHaveText('Three day')
+  await expect(picker.getByRole('button', { name: 'Three day' })).toHaveAttribute('aria-pressed', 'true')
+  await picker.getByRole('button', { name: 'All programs' }).click()
+  await expect(page.getByRole('button', { name: 'Program: All programs' })).toBeVisible()
+  await page.getByRole('button', { name: 'Back to Home' }).click()
+  await page.getByRole('button', { name: /Program Three day/ }).click()
   await page.getByRole('button', { name: /Three day 3 days Active/ }).click()
   await page.getByRole('button', { name: 'Delete program' }).click()
   const deleteProgram = page.getByRole('dialog', { name: 'Delete program?' })
@@ -685,7 +687,7 @@ test('programs can be built, edited, activated, and deleted safely', async ({ pa
   await page.getByRole('button', { name: /Recovery copies/ }).click()
   const programRecovery = page.getByRole('button', { name: /Before program change/ }).first()
   await expect(programRecovery).toBeVisible()
-  await expect(programRecovery).toContainText('Rotating')
+  await expect(programRecovery).toContainText('Replaced automatically')
   await expectNoHorizontalOverflow(page)
 })
 
@@ -707,15 +709,15 @@ test('renaming current templates leaves historic workout names unchanged', async
   await page.getByRole('button', { name: /Program Workout plan/ }).click()
   await page.getByRole('button', { name: /Current program 2 days Active/ }).click()
 
-  await page.getByRole('button', { name: 'Rename', exact: true }).click()
+  await page.getByRole('button', { name: 'Rename program', exact: true }).click()
   const renameProgram = page.getByRole('dialog', { name: 'Rename program' })
   await renameProgram.getByRole('textbox', { name: 'Name' }).fill('Renamed program')
   await renameProgram.getByRole('button', { name: 'Save' }).click()
 
-  await page.getByRole('button', { name: 'Rename Workout A' }).click()
-  const renameWorkout = page.getByRole('dialog', { name: 'Rename workout' })
-  await renameWorkout.getByRole('textbox', { name: 'Name' }).fill('Workout Push')
-  await renameWorkout.getByRole('button', { name: 'Save' }).click()
+  await page.getByRole('button', { name: /Workout A .* Edit/ }).click()
+  await expect(page.locator('.ws-item.editing.open')).toHaveCount(0)
+  await page.getByRole('textbox', { name: 'Workout name' }).fill('Workout Push')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
 
   await expect.poll(() => page.evaluate(async () => {
     const saved = JSON.parse((await import('/src/workoutStorage.ts')).getWorkoutDataRaw() || '{}')
@@ -742,7 +744,7 @@ test('large histories render in fast pages without changing totals', async ({ pa
     const sessions = Array.from({ length: 120 }, (_, index) => ({
       id: `history-${index}`,
       workoutId: 'workout-a',
-      createdAt: now - (index + 1) * 60_000,
+      createdAt: index < 5 ? now - index * 60_000 : now - (index + 30) * 86_400_000,
       groupEntries: {},
     }))
     localStorage.setItem('fitness-hub-v1', JSON.stringify({ sessions }))
@@ -750,13 +752,26 @@ test('large histories render in fast pages without changing totals', async ({ pa
   await page.reload()
   await page.getByRole('button', { name: /History 120 workouts/ }).click()
 
-  await expect(page.locator('.hist-card')).toHaveCount(50)
-  await expect(page.getByRole('button', { name: /Show older workouts 50 of 120 shown/ })).toBeVisible()
+  const cards = page.locator('.hist-card')
+  const older = page.getByRole('button', { name: 'Show older workouts' })
+  await expect(cards).toHaveCount(5)
   await expectNoHorizontalOverflow(page)
-
-  await page.getByRole('button', { name: /Show older workouts/ }).click()
-  await expect(page.locator('.hist-card')).toHaveCount(100)
-  await expect(page.getByRole('button', { name: /Show older workouts 100 of 120 shown/ })).toBeVisible()
+  await older.click()
+  await expect(cards).toHaveCount(55)
+  await older.click()
+  await expect(cards).toHaveCount(105)
+  await cards.last().getByRole('button').click()
+  const before = await page.evaluate(() => window.scrollY)
+  await page.getByRole('button', { name: 'View workout' }).click()
+  await page.locator('.ws-screen.readonly .ws-back').click()
+  await expect(cards).toHaveCount(105)
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeCloseTo(before, 0)
+  await older.click()
+  await expect(cards).toHaveCount(120)
+  await expect(older).toHaveCount(0)
+  await page.locator('.page-head .ws-back').click()
+  await page.getByRole('button', { name: /History 120 workouts/ }).click()
+  await expect(cards).toHaveCount(5)
 })
 
 test('a saved result hidden by an old swap opens in the right History row', async ({ page }) => {
@@ -872,42 +887,19 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
     page.locator('.progress-summary').boundingBox(),
     page.locator('.progress-list').boundingBox(),
   ])
-  expect(listBox!.y).toBeLessThan(summaryBox!.y)
-  await expect(page.getByRole('button', { name: /Progress range: Current program, All history/ })).toBeVisible()
-  await expect(page.getByRole('button', { name: /Progress range: Current program, All history/ })).toContainText('Program & date range')
-  await expect(page.locator('.progress-summary select, .progress-card select')).toHaveCount(0)
-
-  await page.getByRole('button', { name: /Progress range: Current program/ }).click()
-  const programPicker = page.getByRole('dialog', { name: 'Progress range' })
-  const selectedProgramOption = programPicker.getByRole('button', { name: 'Current program' })
-  const unselectedProgramOption = programPicker.getByRole('button', { name: 'All programs' })
-  await expect(selectedProgramOption).toHaveAttribute('aria-pressed', 'true')
-  await expect(programPicker.locator('.progress-picker-option.selected')).toHaveCount(1)
-  await expect(programPicker.locator('.progress-picker-radio')).toHaveCount(0)
-  await expect(programPicker.locator('.progress-picker-check')).toHaveCount(0)
-  const [selectedProgramStyle, unselectedProgramStyle] = await Promise.all([
-    selectedProgramOption.evaluate((option) => ({
-      background: getComputedStyle(option).backgroundColor,
-      border: getComputedStyle(option).borderColor,
-      color: getComputedStyle(option).color,
-    })),
-    unselectedProgramOption.evaluate((option) => ({
-      background: getComputedStyle(option).backgroundColor,
-      border: getComputedStyle(option).borderColor,
-      color: getComputedStyle(option).color,
-    })),
-  ])
-  expect(selectedProgramStyle).not.toEqual(unselectedProgramStyle)
-  await expect(programPicker.getByRole('button', { name: 'Close' })).toHaveCount(0)
-  await expect(programPicker.getByRole('button', { name: 'Apply' })).toBeVisible()
-  await programPicker.getByRole('button', { name: 'Cancel' }).click()
-
+  expect(summaryBox!.y).toBeLessThan(listBox!.y)
+  expect((await page.locator('.progress-period').boundingBox())!.y).toBeLessThan(summaryBox!.y)
+  await expect(page.getByText('Workout summary', { exact: true })).toHaveCount(0)
+  await expect(page.locator('.progress-program, .progress-summary select, .progress-card select')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'All history' })).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.locator('.hist-stat strong').first()).toHaveText('5')
+  await expect(page.locator('.progress-group h2')).toHaveText(['Chest', 'Back'])
   const list = page.locator('.progress-list')
   const press = list.getByRole('button', { name: /Incline Dumbbell Press/ })
   const fly = list.getByRole('button', { name: /Cable Fly/ })
   const back = page.getByRole('button', { name: 'Back to Progress' })
   await expect(page.locator('.progress-exercise-trigger, .progress-chart')).toHaveCount(0)
-  await expect(list.locator('.progress-row')).toHaveText(['Incline Dumbbell Press', 'Machine Row', 'Cable Fly'])
+  await expect(list.locator('.progress-row')).toHaveText(['Incline Dumbbell Press', 'Cable Fly', 'Machine Row'])
   await expect(list.locator('.progress-preview')).toHaveCount(3)
   await expect(press.getByRole('img')).toHaveAccessibleName('36 kg per hand · Failed')
   await expect(fly.getByRole('img')).toHaveAccessibleName('9 kg · Done')
@@ -927,7 +919,7 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await expect(page.locator('.progress-point')).toHaveCount(3)
   await expect(page.locator('.progress-point.failed')).toHaveCount(1)
   await expect(page.locator('.progress-latest-attempt')).toContainText('36 kg per hand')
-  await expect(page.getByText('+4 kg', { exact: true })).toBeVisible()
+  await expect(page.getByText('+4 kg', { exact: true })).toHaveCount(0)
   await expectNoHorizontalOverflow(page)
   await expect(page.locator('.progress-point-control, .progress-nav-button')).toHaveCount(0)
   await expect(page.getByRole('img', { name: /3 attempts: 2 done, 1 failed/ })).toBeVisible()
@@ -971,9 +963,8 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
 
   await back.click()
 
-  await page.getByRole('button', { name: /Progress range: Current program/ }).click()
   await page.getByRole('button', { name: 'Last 3 months' }).click()
-  await page.getByRole('dialog', { name: 'Progress range' }).getByRole('button', { name: 'Apply' }).click()
+  await expect(page.locator('.hist-stat strong').first()).toHaveText('3')
   await expect(fly.locator('.progress-preview')).toHaveCount(0)
   await press.click()
   await expect(page.locator('.progress-point')).toHaveCount(2)
@@ -987,9 +978,8 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await page.getByRole('button', { name: 'Show all history' }).click()
   await expect(page.locator('.progress-point')).toHaveCount(1)
   await back.click()
-  await page.getByRole('button', { name: /Progress range: Current program/ }).click()
   await page.getByRole('button', { name: 'Last 3 months' }).click()
-  await page.getByRole('dialog', { name: 'Progress range' }).getByRole('button', { name: 'Apply' }).click()
+  await expect(page.locator('.hist-stat strong').first()).toHaveText('3')
 
   await page.getByRole('button', { name: 'Back to Home' }).click()
   await expect(page.getByRole('heading', { name: 'Fitness Hub' })).toBeVisible()
@@ -1004,4 +994,41 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await expect(page.locator('.ws-item.open .ws-name')).toHaveText('Incline Dumbbell Press')
   await expect(page.locator('.ws-item.open .ws-item-head')).toContainText('Failed')
   await expect(page.getByRole('button', { name: 'End workout early' })).toHaveCount(0)
+})
+
+test('empty clicks and selections keep all 28 progress dots in place', async ({ page }) => {
+  await page.setViewportSize({ width: 1250, height: 890 })
+  await page.evaluate(() => {
+    const now = Date.now()
+    const id = 'incline-db-chest-press'
+    const sessions = Array.from({ length: 28 }, (_, index) => {
+      const createdAt = now - (28 - index) * 86_400_000
+      const result = index % 2 ? 'failure' : 'success'
+      const entry = { weight: 28 + Math.floor(index / 4), reps: 8, perHand: true, result }
+      return {
+        id: 'dot-' + index, workoutId: 'workout-a', createdAt, finishedAt: createdAt + 3_600_000,
+        groupEntries: { [id]: { activeVariantId: id, entries: { [id]: entry } } },
+      }
+    })
+    localStorage.setItem('fitness-hub-v1', JSON.stringify({ sessions }))
+  })
+  await page.reload()
+  await page.getByRole('button', { name: /Progress Stats/ }).click()
+  await page.getByRole('button', { name: /Incline Dumbbell Press/ }).click()
+  const dots = page.locator('.progress-chart .progress-point')
+  await expect(dots).toHaveCount(28)
+  const geometry = () => dots.evaluateAll(nodes => nodes.map(dot => ['cx', 'cy', 'r'].map(key => dot.getAttribute(key))))
+  const before = await geometry()
+  const point = await dots.nth(12).boundingBox()
+  const latest = page.locator('.progress-latest-attempt')
+  await page.mouse.click(point!.x + point!.width / 2, point!.y + point!.height + 5)
+  await expect(latest).toContainText('Latest attempt')
+  await dots.nth(12).click()
+  await expect(latest).toContainText('31 kg per hand · Done')
+  await page.mouse.click(point!.x + 80, point!.y + 60)
+  await expect(latest).toContainText('31 kg per hand · Done')
+  expect(await geometry()).toEqual(before)
+  await page.getByRole('button', { name: 'Estimated 1RM' }).click()
+  await expect(dots).toHaveCount(28)
+  await expect(latest).not.toContainText(/[+−]|No change/)
 })

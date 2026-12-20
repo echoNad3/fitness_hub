@@ -1,6 +1,5 @@
 /* Progress uses the same cards, segmented controls, and dialog choices as the rest of the app. */
 
-.progress-summary,
 .progress-card {
   padding: var(--space-4);
   display: grid;
@@ -10,9 +9,9 @@
   border-radius: var(--radius-card);
 }
 
-.progress-summary-trigger {
+.progress-program {
   width: 100%;
-  height: 68px;
+  min-height: var(--tap);
   padding: var(--space-3);
   display: flex;
   align-items: center;
@@ -27,37 +26,23 @@
   cursor: pointer;
 }
 
-.progress-summary-trigger > span:first-child {
-  display: grid;
-  gap: var(--space-1);
+.progress-program > span:first-child {
   min-width: 0;
-}
-
-.progress-summary-trigger strong {
+  overflow-wrap: anywhere;
   font-size: var(--fs-label);
   font-weight: var(--fw-semibold);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-.progress-section-title {
-  font-size: var(--fs-body);
-  font-weight: var(--fw-bold);
+.progress-filters {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  margin-block: calc(-1 * var(--space-2));
+  padding-block: calc(var(--space-2) + env(safe-area-inset-top)) var(--space-2);
+  background: var(--bg);
 }
 
-.progress-summary-trigger small {
-  color: var(--muted);
-  font-size: var(--fs-meta);
-}
-
-.progress-summary-trigger small {
-  display: block;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
+.progress-period button,
 .progress-measure button {
   font-size: var(--fs-label);
   min-height: var(--tap);
@@ -72,40 +57,9 @@
   transform: translateY(-2px) rotate(45deg);
 }
 
-.progress-summary-trigger:focus-visible {
+.progress-program:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
-}
-
-
-.progress-range-options,
-.progress-range-section {
-  min-width: 0;
-  display: grid;
-}
-
-.progress-range-options {
-  max-height: min(62dvh, 480px);
-  gap: var(--space-4);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-
-.progress-range-section {
-  gap: var(--space-2);
-}
-
-.progress-range-section > strong {
-  color: var(--quiet);
-  font-size: var(--fs-caption);
-  font-weight: var(--fw-bold);
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-}
-
-.progress-range-section .progress-picker-options {
-  max-height: none;
-  overflow: visible;
 }
 
 .progress-picker-options {
@@ -149,6 +103,22 @@
 
 .progress-list {
   display: grid;
+  gap: var(--space-5);
+  margin-top: var(--space-2);
+}
+
+.progress-group h2 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-2) var(--space-1);
+  color: var(--muted);
+  font-size: var(--fs-label);
+  font-weight: var(--fw-semibold);
+}
+
+.progress-rows {
+  display: grid;
   padding-inline: var(--space-4);
   background: var(--surface);
   border: 1px solid var(--line);
@@ -156,6 +126,7 @@
 }
 
 .progress-row {
+  scroll-margin-top: calc(80px + env(safe-area-inset-top));
   display: grid;
   grid-template-columns: minmax(0, 1fr) clamp(68px, 22vw, 88px);
   align-items: center;
@@ -253,6 +224,16 @@
   vector-effect: non-scaling-stroke;
 }
 
+.progress-series.dense .progress-point {
+  stroke-width: 1.5;
+}
+
+.progress-selection {
+  stroke: var(--accent-line);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
 .progress-point.failed {
   fill: var(--surface);
 }
@@ -331,7 +312,7 @@
   min-height: 72px;
   padding: var(--space-3);
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--space-3);
   color: var(--text);
@@ -343,7 +324,6 @@
 }
 
 .progress-latest-main,
-.progress-period-change,
 .progress-attempt-list button > span:first-child {
   min-width: 0;
   display: grid;
@@ -375,18 +355,6 @@
   line-height: 1.35;
 }
 
-.progress-period-change {
-  justify-items: end;
-  text-align: right;
-}
-
-.progress-period-change strong {
-  font-size: var(--fs-label);
-  font-variant-numeric: tabular-nums;
-}
-
-.progress-period-change strong.up { color: var(--success); }
-.progress-period-change strong.down { color: var(--danger); }
 .result-done { color: var(--success); font-style: normal; }
 .result-failed { color: var(--danger); font-style: normal; }
 
@@ -459,7 +427,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .progress-summary-trigger,
+  .progress-program,
   .progress-picker-option {
     transition: none;
   }

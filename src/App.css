@@ -216,7 +216,13 @@ h2 {
     background-color 120ms ease;
 }
 
+.choice.sync-copy {
+  padding-block: var(--space-3);
+}
+
 .copy-summary {
+  font-weight: var(--fw-medium);
+  font-variant-numeric: tabular-nums;
   display: block;
   margin-top: var(--space-1);
   font-size: var(--fs-meta);
@@ -440,7 +446,8 @@ label.choice:focus-within {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-2);
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
 }
 
 .recovery-choice-meta em {

@@ -3,7 +3,7 @@ import { CloudWriteConflictError } from './cloudWrite'
 import { canonicalRecoveryJson } from './recovery'
 import { recoveryReady, quarantinedIds } from './recoveryStorage'
 import { preserveDamagedAccount, watchWorkoutStorage, workoutOwner, workoutTimestamp, staleWorkoutTab, waitForWorkoutWrites, flagDamagedWorkout } from './workoutStorage'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ErrorBoundary } from './ErrorBoundary'
 import { useCallback, useEffectEvent } from 'react'
 // Load these with Home. An update can retire the old chunks while a workout is open offline.
@@ -95,12 +95,7 @@ import {
 import { missingRecoveryIds, pendingRecoveryUploads, preserveBeforeCloudReplacement } from './recoverySync'
 import { recoveryStorageUsage } from './recoveryStorage'
 import { getWorkoutDataRaw, persistWorkoutData, workoutDataLoadedSafely } from './workoutStorage'
-import {
-  HISTORY_PAGE_SIZE,
-  clampHistoryCount,
-  historyCountForIndex,
-  nextHistoryCount,
-} from './historyPagination'
+import { historyVisibleCount, HISTORY_DAYS } from './historyPagination'
 import type { ExerciseVariant, PreviousResult, ResultStatus, WorkoutId } from './workoutTypes'
 import { categoryLabel, muscleColor, muscleColorStyle } from './workoutPresentation'
 import { useHoldStepper } from './useHoldStepper'
@@ -115,6 +110,7 @@ import {
   normalizeProgramState,
   programForWorkout,
   snapshotWorkoutForSession,
+  workoutNameForIndex,
   type ExerciseGroup,
   type WorkoutProgram,
   type WorkoutTemplate,
@@ -826,7 +822,7 @@ function App() {
   const [editDirty, setEditDirty] = useState(false)
   const [cloudUser, setCloudUser] = useState<CloudUser | null>(null)
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle')
-  const [syncConflict, setSyncConflict] = useState<{ remote: CloudState; remoteUpdatedAt: number; local: AppData; userId: string } | null>(null)
+  const [syncConflict, setSyncConflict] = useState<{ remote: CloudState; remoteUpdatedAt: number; local: AppData; localUpdatedAt: number; userId: string } | null>(null)
   const choiceRef = useRef<{ conflict: NonNullable<typeof syncConflict>; keep: 'device' | 'account' } | null>(null)
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string
@@ -841,7 +837,11 @@ function App() {
   } | null>(null)
   const [workoutSummaryDialog, setWorkoutSummaryDialog] = useState<WorkoutSummaryDialog | null>(null)
   const [historyOptionsSessionId, setHistoryOptionsSessionId] = useState<string | null>(null)
-  const [historyVisibleCount, setHistoryVisibleCount] = useState(HISTORY_PAGE_SIZE)
+  const [olderHistoryPages, setOlderHistoryPages] = useState(0)
+  const historyScroll = useRef(0)
+  useLayoutEffect(() => {
+    if (screen.name === 'global-history') window.scrollTo({ top: historyScroll.current })
+  }, [screen.name])
   const [durationDialog, setDurationDialog] = useState<DurationDialog | null>(null)
   const [syncError, setSyncError] = useState('')
   const [syncAttempt, setSyncAttempt] = useState(0)
@@ -852,8 +852,8 @@ function App() {
   const [apkDialogOpen, setApkDialogOpen] = useState(false)
   const [passwordDialog, setPasswordDialog] = useState<PasswordDialog | null>(null)
   const [programDialog, setProgramDialog] = useState<ProgramDialog | null>(null)
-  const [workoutNameDialog, setWorkoutNameDialog] = useState<WorkoutNameDialog | null>(null)
-  const [progressRangeOpen, setProgressRangeOpen] = useState(false)
+  const [workoutName, setWorkoutName] = useState('')
+  const [progressProgramOpen, setProgressProgramOpen] = useState(false)
   const [editingProgramWorkoutId, setEditingProgramWorkoutId] = useState<string | null>(null)
   const [plannerExpandedId, setPlannerExpandedId] = useState('')
   // When this device last completed a successful sync — shown on the home account row.
@@ -875,7 +875,7 @@ function App() {
   const [restPulse, setRestPulse] = useState(false)
   const [restNotificationMessage, setRestNotificationMessage] = useState('')
   const [vibrationMessage, setVibrationMessage] = useState('')
-  // Inline result note for the Export/Import backup rows (shown in place of the row subtitle, like
+  // Inline result note for the Export/Restore from file rows (shown in place of the row subtitle, like
   // the Test vibration row) — the app never uses browser alert/confirm popups.
   const [backupMessage, setBackupMessage] = useState<{ target: 'export' | 'import'; text: string; error?: boolean } | null>(null)
   const backupRequest = useRef(0)
@@ -963,8 +963,7 @@ function App() {
     syncConflict !== null ||
     startDialogOpen ||
     programDialog !== null ||
-    workoutNameDialog !== null ||
-    progressRangeOpen
+    progressProgramOpen
   const overlayCount = (editMode ? 1 : 0) + (dialogOpen ? 1 : 0)
   const editModeRef = useRef(editMode)
   editModeRef.current = editMode
@@ -1661,7 +1660,7 @@ function App() {
               ((!knownUser && localMeaningful) || (direction === 'none' && (knownUser || localMeaningful)) ||
                 (direction === 'pull' && openWorkout) || choice)) {
             syncReadyRef.current = false
-            setSyncConflict({ remote, remoteUpdatedAt: remoteTime, local: base, userId: cloudUserId })
+            setSyncConflict({ remote, remoteUpdatedAt: remoteTime, local: base, localUpdatedAt, userId: cloudUserId })
             setSyncStatus('conflict')
             manualSyncPendingRef.current = false
             return
@@ -1690,7 +1689,6 @@ function App() {
               setHistoryOptionsSessionId(null)
               setDurationDialog(null)
               setProgramDialog(null)
-              setWorkoutNameDialog(null)
               setWorkoutSummaryDialog(null)
             }
             if (!same && ['session', 'program'].includes(screenRef.current.name)) {
@@ -1933,6 +1931,9 @@ function App() {
       }
 
       scrollTimer.current = window.setTimeout(() => {
+        // Editor scrolling is temporary. A delayed scroll write during Save would also
+        // change the draft identity while its recovery copy is being written.
+        if (draftRef.current) return
         const y = Math.round(window.scrollY)
         setData((current) => ({
           ...current,
@@ -2140,100 +2141,48 @@ function App() {
     void haptics.confirm()
   }
 
-  const submitWorkoutNameDialog = async () => {
-    if (!workoutNameDialog) return
-    const name = workoutNameDialog.name.trim()
-    if (!name) {
-      setWorkoutNameDialog({ ...workoutNameDialog, error: 'Enter a workout name.' })
-      void haptics.reject()
-      return
+  const addProgramWorkout = (program: WorkoutProgram) => {
+    if (programsLocked || commitLock.current || program.workoutIds.length >= MAX_PROGRAM_DAYS) return
+    const names = new Set(data.templates.filter(t => program.workoutIds.includes(t.id)).map(t => t.name.trim().toLowerCase()))
+    let index = program.workoutIds.length
+    if (names.has(workoutNameForIndex(index).toLowerCase())) {
+      index = 0
+      while (names.has(workoutNameForIndex(index).toLowerCase())) index++
     }
-    const program = data.programs.find((candidate) => candidate.id === workoutNameDialog.programId)
-    const duplicate = program?.workoutIds.some((workoutId) => {
-      if (workoutId === workoutNameDialog.workoutId) return false
-      return data.templates.find((template) => template.id === workoutId)?.name.toLocaleLowerCase() === name.toLocaleLowerCase()
-    })
-    if (duplicate) {
-      setWorkoutNameDialog({ ...workoutNameDialog, error: 'Use a different workout name.' })
-      void haptics.reject()
-      return
-    }
-    if (await storeRecoveryCopy('before-program-change') === 'error') {
-      void haptics.reject()
-      return
-    }
-
-    setData((current) => ({
-      ...current,
-      templates: current.templates.map((template) =>
-        template.id === workoutNameDialog.workoutId ? { ...template, name } : template,
-      ),
-    }))
-    setWorkoutNameDialog(null)
-    void haptics.confirm()
+    const workout = createBlankWorkout(index, data.restSeconds, createId)
+    openProgramWorkoutEditor(workout, program.id)
   }
 
-  const setProgramDays = (program: WorkoutProgram, days: number) => {
-    const nextDays = Math.min(MAX_PROGRAM_DAYS, Math.max(MIN_PROGRAM_DAYS, Math.round(days)))
-    if (programsLocked || nextDays === program.workoutIds.length) return
-
-    if (nextDays > program.workoutIds.length) {
-      const added = Array.from(
-        { length: nextDays - program.workoutIds.length },
-        (_, offset) => createBlankWorkout(program.workoutIds.length + offset, data.restSeconds, createId),
-      )
-      const names = new Set(activeNames(program, data.templates))
-      for (const workout of added) {
-        for (let n = 0; names.has(workout.name.toLowerCase()); n++) workout.name = 'Workout ' + String.fromCharCode(65 + n)
-        names.add(workout.name.toLowerCase())
-      }
-      setData((current) => {
-        const defaults = addTemplateDefaults(current, added)
-        return {
-          ...current,
-          templates: [...current.templates, ...added],
-          programs: current.programs.map((candidate) =>
-            candidate.id === program.id
-              ? { ...candidate, workoutIds: [...candidate.workoutIds, ...added.map((workout) => workout.id)] }
-              : candidate,
-          ),
-          ...defaults,
-        }
-      })
-      void haptics.selection()
-      return
-    }
-
-    const removedIds = new Set(program.workoutIds.slice(nextDays))
+  const removeProgramWorkout = (program: WorkoutProgram, workoutId: string) => {
+    const base = editSnapshotRef.current
+    const saved = base?.templates.find(template => template.id === workoutId)
+    if (!base || !saved || programsLocked || program.workoutIds.length <= MIN_PROGRAM_DAYS) return
     setConfirmDialog({
-      title: `Change to ${nextDays} ${nextDays === 1 ? 'day' : 'days'}?`,
-      message: 'Removed days disappear from this program. Their workout history stays.',
-      confirmLabel: 'Change days',
-      warning: true,
+      title: `Remove ${saved.name}?`,
+      message: 'This removes the workout from your program. Your history stays.',
+      confirmLabel: 'Remove',
+      danger: true,
       onConfirm: async () => {
-        if (await storeRecoveryCopy('before-program-change') === 'error') {
+        if (await storeRecoveryCopy('before-program-change', base) === 'error') {
           setConfirmDialog(c => c && { ...c, message: 'Safety copy failed. Nothing changed. Free some space and retry.' })
           return false
         }
-        const update = (current: AppData) => {
-          const removedTemplates = current.templates.filter((template) => removedIds.has(template.id))
-          const defaults = removeTemplateDefaults(current, removedTemplates)
-          return {
-            ...current,
-            templates: current.templates.filter((template) => !removedIds.has(template.id)),
-            programs: current.programs.map((candidate) =>
-              candidate.id === program.id
-                ? { ...candidate, workoutIds: candidate.workoutIds.slice(0, nextDays) }
-                : candidate,
-            ),
-            currentSessionByWorkout: Object.fromEntries(
-              Object.entries(current.currentSessionByWorkout).filter(([workoutId]) => !removedIds.has(workoutId)),
-            ),
-            ...defaults,
-          }
+        // Remove the saved day without committing any pending editor changes.
+        const next = {
+          ...base,
+          ...removeTemplateDefaults(base, [saved]),
+          templates: base.templates.filter(t => t.id !== workoutId),
+          programs: base.programs.map(p => p.id !== program.id ? p : {
+            ...p, workoutIds: p.workoutIds.filter(id => id !== workoutId),
+          }),
+          currentSessionByWorkout: Object.fromEntries(
+            Object.entries(base.currentSessionByWorkout).filter(([id]) => id !== workoutId),
+          ),
         }
-        if (!await commitReplacement(update(committedRef.current))) return false
+        if (!await commitReplacement(next, undefined, () => committedRef.current === base && !staleWorkoutTab())) return false
+        discardDraft()
         setConfirmDialog(null)
+        window.scrollTo({ top: 0 })
       },
     })
   }
@@ -2308,9 +2257,20 @@ function App() {
     setEditMode(true)
   }
 
-  const openProgramWorkoutEditor = (workout: WorkoutTemplate) => {
+  const openProgramWorkoutEditor = (workout: WorkoutTemplate, newDayProgramId?: string) => {
     if (programsLocked || commitLock.current) return
     beginDraft()
+    setWorkoutName(workout.name)
+    if (newDayProgramId) {
+      // Only Save adds the new day to the program.
+      setData(current => ({
+        ...current,
+        ...addTemplateDefaults(current, [workout]),
+        templates: [...current.templates, workout],
+        programs: current.programs.map(p => p.id === newDayProgramId
+          ? { ...p, workoutIds: [...p.workoutIds, workout.id] } : p),
+      }))
+    }
     if (workout.needsExerciseName) {
       // Only a named exercise is committed. Cancelling leaves the day unconfigured.
       const { needsExerciseName: _pending, ...day } = workout
@@ -2326,7 +2286,8 @@ function App() {
       }))
     }
     setEditingProgramWorkoutId(workout.id)
-    setPlannerExpandedId(workout.groups[0]?.id ?? '')
+    setPlannerExpandedId(workout.needsExerciseName ? workout.groups[0].id : '')
+    window.scrollTo({ top: 0 })
   }
 
   const weightValidity = (id: string, valid: boolean) => {
@@ -2340,6 +2301,18 @@ function App() {
     const currentDraft = draftRef.current
     if (!base || !currentDraft || confirmBusyRef.current) return
     const workoutId = screen.name === 'session' ? screen.workoutId : editingProgramWorkoutId
+    const name = workoutName.trim()
+    if (screen.name === 'program') {
+      const plan = currentDraft.programs.find(p => p.id === screen.programId)
+      const duplicate = plan?.workoutIds.some(id => id !== workoutId &&
+        currentDraft.templates.find(t => t.id === id)?.name.toLocaleLowerCase() === name.toLocaleLowerCase())
+      if (!name || duplicate) {
+        setEditError(!name ? 'Enter a workout name.' : 'Use a different workout name.')
+        document.getElementById('workout-name')?.focus()
+        void haptics.reject()
+        return
+      }
+    }
     const unnamed = currentDraft.templates.find(t => t.id === workoutId)?.groups.find(g => !soleVariant(g).name.trim())
     if (unnamed) {
       setCheckNames(true)
@@ -2361,7 +2334,8 @@ function App() {
       const current = () => committedRef.current === base && currentDraft === draftRef.current && !staleWorkoutTab()
       if (!current()) { setEditError('This workout changed elsewhere. Export your edits and reopen it.'); return }
       const next = screen.name === 'session'
-        ? transitionSession(currentDraft, screen.sessionId) : currentDraft
+        ? transitionSession(currentDraft, screen.sessionId)
+        : { ...currentDraft, templates: currentDraft.templates.map(t => t.id === workoutId ? { ...t, name } : t) }
       if (!isValidBackup(next)) { setEditError('Check exercise names, weights and visible exercises.'); return }
       if (await storeRecoveryCopy('before-workout-edit', base) === 'error') {
         setEditError('Could not save a safety copy. Free some space and try again.')
@@ -2429,14 +2403,11 @@ function App() {
     setDurationDialog(null)
     setRecoveryDialog(null)
     setProgramDialog(null)
-    setWorkoutNameDialog(null)
-    setProgressRangeOpen(false)
+    setProgressProgramOpen(false)
     if (syncConflictRef.current) void cancelSyncConflict()
   }
 
   const scrollToSession = (sessionId: string) => {
-    const index = sortedSessions.findIndex((session) => session.id === sessionId)
-    setHistoryVisibleCount((current) => Math.max(current, historyCountForIndex(index, sortedSessions.length)))
     window.setTimeout(() => {
       const card = document.getElementById(`hist-${sessionId}`)
       card?.scrollIntoView({ behavior: scrollBehavior(), block: 'center' })
@@ -2720,7 +2691,7 @@ function App() {
             </span>
             <span className="home-resume-sub">
               {getSessionWorkout(resumable).name} · {countDone(resumable)} of{' '}
-              {displayedGroups(getSessionWorkout(resumable).groups).length} done
+              {displayedGroups(getSessionWorkout(resumable).groups).length} logged
             </span>
             <span className="home-rail" aria-hidden="true">
               {displayedGroups(getSessionWorkout(resumable).groups).map(({ group }) => {
@@ -2735,7 +2706,7 @@ function App() {
         {!resumable && (
           <button className="home-start-primary" type="button" onClick={() => setStartDialogOpen(true)}>
             <span className="home-start-main">
-              <strong>Start workout</strong>
+              <strong>{suggestedWorkout.needsExerciseName ? 'Set up workout' : 'Start workout'}</strong>
               <small>Up next · {getWorkout(suggestedId).name}</small>
             </span>
             <Icon name="forward" size={24} />
@@ -2744,7 +2715,11 @@ function App() {
 
         <div className="home-tiles">
           <div className="home-bottom-tiles">
-            <button className="home-tile" type="button" onClick={() => navigate({ name: 'global-history' })}>
+            <button className="home-tile" type="button" onClick={() => {
+              setOlderHistoryPages(0)
+              historyScroll.current = 0
+              navigate({ name: 'global-history' })
+            }}>
               <span className="home-tile-icon"><Icon name="history" size={22} /></span>
               <span className="home-tile-text">
                 <span>History</span>
@@ -2766,7 +2741,7 @@ function App() {
               <span className="home-tile-icon"><Icon name="program" size={22} /></span>
               <span className="home-tile-text">
                 <span>Program</span>
-                <small>Workout plan</small>
+                <small>{data.programs.length > 1 ? activeProgram.name : 'Workout plan'}</small>
               </span>
             </button>
 
@@ -2825,10 +2800,10 @@ function App() {
                 }}
               >
                 <span className="start-next-main">
-                  <small>Up next</small>
+                  <small>{suggestedWorkout.needsExerciseName ? 'Set up' : 'Up next'}</small>
                   <strong>{getWorkout(suggestedId).name}</strong>
                 </span>
-                <Icon name="play" size={22} />
+                <Icon name={suggestedWorkout.needsExerciseName ? "forward" : "play"} size={22} />
               </button>
 
               {otherWorkouts.length > 0 && (
@@ -2845,6 +2820,7 @@ function App() {
                       }}
                     >
                       <span>{workout.name}</span>
+                      {workout.needsExerciseName && <span className="program-edit-label">Set up</span>}
                       <Icon name="forward" size={18} />
                     </button>
                   ))}
@@ -2862,9 +2838,10 @@ function App() {
   }
 
   const renderHistory = (sessions: WorkoutSession[], onBack: () => void, title = 'History') => {
-    const tracker = buildTrackerDays(sessions)
-    const visibleCount = clampHistoryCount(historyVisibleCount, sessions.length)
+    const today = new Date()
+    const visibleCount = historyVisibleCount(sessions, olderHistoryPages, today)
     const visibleSessions = sessions.slice(0, visibleCount)
+    const tracker = buildTrackerDays(visibleSessions, today)
 
     return (
       <Page title={title} onBack={onBack}>
@@ -2923,7 +2900,10 @@ function App() {
                     id={`hist-${session.id}`}
                     key={session.id}
                   >
-                    <button className="hist-open" type="button" onClick={() => setHistoryOptionsSessionId(session.id)}>
+                    <button className="hist-open" type="button" onClick={() => {
+                      historyScroll.current = window.scrollY
+                      setHistoryOptionsSessionId(session.id)
+                    }}>
                       <span className="hist-main">
                         <strong>{workout.name}</strong>
                         <small>{formatHistorySessionLine(session, showHistoryProgram)}</small>
@@ -2931,7 +2911,7 @@ function App() {
                       </span>
                       <span className={`hist-chip ${status}`}>
                         {sessionStatusLabel(status)}
-                        <em>{doneCount}/{total}</em>
+                        {status !== 'done' && <em>{doneCount}/{total} logged</em>}
                       </span>
                     </button>
                   </article>
@@ -2942,10 +2922,9 @@ function App() {
               <button
                 className="hist-load-more"
                 type="button"
-                onClick={() => setHistoryVisibleCount((current) => nextHistoryCount(current, sessions.length))}
+                onClick={() => setOlderHistoryPages(pages => pages + 1)}
               >
                 Show older workouts
-                <small>{visibleCount} of {sessions.length} shown</small>
               </button>
             )}
           </>
@@ -3078,25 +3057,57 @@ function App() {
     return `${copies} on this device`
   })()
 
+  const renderAlternativePicker = () => {
+    if (!linkDialog) return null
+    const workout = data.templates.find((template) => template.id === linkDialog.workoutId)
+    const source = workout?.groups.find((group) => group.id === linkDialog.groupId)
+    if (!workout || !source) return null
+    const candidates = workout.groups.filter((group) => group !== source && !group.linkId)
+    const sourceName = soleVariant(source).name || 'New exercise'
+    const choices = (groups: ExerciseGroup[], label: string) => groups.length > 0 && (
+      <div className="choice-list">
+        <p className="dialog-help">{label}</p>
+        {groups.map(group => (
+          <button key={group.id} className="choice" type="button"
+            onClick={() => linkExercise(workout.id, source.id, group.id)}>
+            <span className="ws-dot" style={{ background: muscleColor(soleVariant(group).category) }} aria-hidden="true" />
+            <span>{soleVariant(group).name || 'New exercise'}</span>
+          </button>
+        ))}
+      </div>
+    )
+    const above = candidates.filter(group => firstInWorkout(workout, source.id, group.id) === group)
+    const below = candidates.slice(above.length)
+    return (
+      <Dialog title="Set alternative">
+        {choices(above, `Your pick stays visible. ${sourceName} becomes the alternative.`)}
+        {choices(below, `${sourceName} stays visible.`)}
+        <button className="choice-cancel" type="button" onClick={() => setLinkDialog(null)}>Cancel</button>
+      </Dialog>
+    )
+  }
+
   const renderProgramWorkoutEditor = (program: WorkoutProgram, workout: WorkoutTemplate) => (
     <>
       <main className="ws-screen editing program-workout-editor">
         <header className="ws-header">
-          <button className="ws-back" type="button" disabled={editingBusy} aria-label="Discard changes" onClick={() => window.history.back()}>
-            <Icon name="close" />
-          </button>
+          <button className="ws-back" type="button" disabled={editingBusy} onClick={() => window.history.back()}>Cancel</button>
           <div className="ws-head-title">
-            <strong>{workout.name}</strong>
-            <span>{program.name}</span>
+            <strong>{committed.templates.some(t => t.id === workout.id) ? 'Edit workout' : 'New workout'}</strong>
           </div>
-          <div className="ws-head-actions">
-            <button className="ws-back ws-edit-toggle saving" type="button" disabled={editingBusy} aria-label="Save changes" onClick={saveProgramWorkoutEditor}>
-              <Icon name="check" />
-            </button>
-          </div>
+          <button className="ws-back ws-edit-toggle saving" type="button" disabled={editingBusy} onClick={saveProgramWorkoutEditor}>Save</button>
         </header>
 
         <section className="ws-list" aria-label={`${workout.name} exercises`}>
+          <label className="ex-field">
+            <span>Workout name</span>
+            <input id="workout-name" className="ws-editor-input" type="text" maxLength={80} disabled={editingBusy}
+              value={workoutName} onChange={(event) => {
+                setWorkoutName(event.target.value)
+                setEditDirty(true)
+                if (!invalidWeights.current.size) setEditError('')
+              }} />
+          </label>
           {editError && <p className="auth-error" role="alert">{editError}</p>}
           <ErrorBoundary fallback={<p role="alert">Editor unavailable. Go back to your workout and try again when online.</p>}>
             <WorkoutEditorList
@@ -3142,40 +3153,14 @@ function App() {
             <Icon name="plus" size={18} />
             Add exercise
           </button>
+          {program.workoutIds.length > MIN_PROGRAM_DAYS && committed.templates.some(t => t.id === workout.id) && (
+            <button type="button" className="program-delete" disabled={editingBusy}
+              onClick={() => removeProgramWorkout(program, workout.id)}>Remove workout</button>
+          )}
         </section>
       </main>
 
-      {linkDialog && (() => {
-        const source = workout.groups.find((group) => group.id === linkDialog.groupId)
-        const candidates = workout.groups.filter(
-          (group) => group.id !== linkDialog.groupId && !group.linkId,
-        )
-        return (
-          <Dialog title="Link exercise">
-            <p className="dialog-help">
-              Choose the exercise to swap with {source ? soleVariant(source).name : 'this exercise'}.
-            </p>
-            {candidates.length === 0 ? (
-              <p className="dialog-help">No exercises available.</p>
-            ) : (
-              <div className="choice-list">
-                {candidates.map((group) => (
-                  <button
-                    key={group.id}
-                    className="choice"
-                    type="button"
-                    onClick={() => linkExercise(workout.id, linkDialog.groupId, group.id)}
-                  >
-                    <span className="ws-dot" style={{ background: muscleColor(soleVariant(group).category) }} aria-hidden="true" />
-                    <span>{soleVariant(group).name}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-            <button className="choice-cancel" type="button" onClick={() => setLinkDialog(null)}>Cancel</button>
-          </Dialog>
-        )
-      })()}
+      {renderAlternativePicker()}
     </>
   )
 
@@ -3242,89 +3227,45 @@ function App() {
 
     const active = program.id === data.activeProgramId
     return (
-      <Page title={program.name} onBack={() => goBack({ name: 'programs' })}>
+      <Page title={<span className="program-title"><span>{program.name}</span>{active && <em>Active</em>}</span>} onBack={() => goBack({ name: 'programs' })}>
         {programsLocked && (
           <p className="program-lock" role="status">
             Finish the current workout to make changes.
           </p>
         )}
 
-        <section className="program-overview">
-          <div className="program-overview-head">
-            <span>
-              <strong>{program.workoutIds.length} {program.workoutIds.length === 1 ? 'workout day' : 'workout days'}</strong>
-            </span>
-            {active && <em>Active</em>}
-          </div>
-          <div className="program-overview-actions">
-            <button
-              type="button"
-              disabled={programsLocked}
-              onClick={() => setProgramDialog({ mode: 'rename', programId: program.id, name: program.name, error: '' })}
-            >
-              Rename
-            </button>
-            {!active && (
-              <button className="primary-action" type="button" disabled={programsLocked} onClick={() => activateProgram(program)}>
-                Use program
-              </button>
-            )}
-          </div>
-        </section>
-
-        <section className="program-days">
-          <span className="progress-filter-label">Days</span>
-          <div className="ex-segment program-day-count" role="group" aria-label="Program days">
-            {Array.from({ length: MAX_PROGRAM_DAYS }, (_, index) => index + 1).map((days) => (
-              <button
-                className={program.workoutIds.length === days ? 'sel' : undefined}
-                type="button"
-                key={days}
-                disabled={programsLocked}
-                aria-pressed={program.workoutIds.length === days}
-                onClick={() => setProgramDays(program, days)}
-              >
-                {days}
-              </button>
-            ))}
-          </div>
-        </section>
-
         <div className="program-workouts">
-          {workouts.map((workout) => (
-            <div
-              className="program-workout-row"
-              key={workout.id}
-            >
-              <button
-                className="program-workout-open"
-                type="button"
-                disabled={programsLocked}
-                onClick={() => openProgramWorkoutEditor(workout)}
-              >
-                <span>
+          {workouts.map((workout) => {
+            const count = displayedGroups(workout.groups).length
+            return (
+              <button className="program-workout-row" key={workout.id} type="button" disabled={programsLocked}
+                onClick={() => openProgramWorkoutEditor(workout)}>
+                <span className="program-card-main">
                   <strong>{workout.name}</strong>
-                  <small>{displayedGroups(workout.groups).length} {displayedGroups(workout.groups).length === 1 ? 'exercise' : 'exercises'}</small>
+                  {!workout.needsExerciseName && <small>{count} {count === 1 ? 'exercise' : 'exercises'}</small>}
                 </span>
+                <span className="program-edit-label">{workout.needsExerciseName ? 'Set up' : 'Edit'}<Icon name="forward" size={18} /></span>
               </button>
-              <button
-                className="program-workout-rename"
-                type="button"
-                disabled={programsLocked}
-                aria-label={`Rename ${workout.name}`}
-                onClick={() => setWorkoutNameDialog({
-                  programId: program.id,
-                  workoutId: workout.id,
-                  name: workout.name,
-                  error: '',
-                })}
-              >
-                <Icon name="edit" size={18} />
-              </button>
-            </div>
-          ))}
+            )
+          })}
         </div>
 
+        {workouts.length < MAX_PROGRAM_DAYS && (
+          <button className="program-new" type="button" disabled={programsLocked} onClick={() => addProgramWorkout(program)}>
+            <Icon name="plus" size={18} /> Add workout
+          </button>
+        )}
+        <div className="program-actions">
+          <button type="button" disabled={programsLocked}
+            onClick={() => setProgramDialog({ mode: 'rename', programId: program.id, name: program.name, error: '' })}>
+            Rename program
+          </button>
+          {!active && (
+            <button className="primary-action" type="button" disabled={programsLocked} onClick={() => activateProgram(program)}>
+              Use program
+            </button>
+          )}
+        </div>
         {data.programs.length > 1 && (
           <button
             className="program-delete"
@@ -3427,13 +3368,13 @@ function App() {
           onClick={() => void exportData()}
         >
           <span className="set-main">
-            <strong>Export backup</strong>
+            <strong>Save backup file</strong>
             <small className={backupMessage?.target === 'export' && backupMessage.error ? 'set-note-error' : undefined} role="status">
               {backupBusy === 'export'
                 ? 'Saving…'
                 : backupMessage?.target === 'export'
                   ? backupMessage.text
-                  : nearBackupLimit ? 'Almost 10 MB. Export a copy now.' : 'Save app data'}
+                  : nearBackupLimit ? 'Almost 10 MB. Save a copy now.' : 'Programs and workout history'}
             </small>
           </span>
           <Icon name="download" />
@@ -3447,7 +3388,7 @@ function App() {
           onClick={() => void requestBackupImport()}
         >
           <span className="set-main">
-            <strong>Import backup</strong>
+            <strong>Restore from file</strong>
             <small className={backupMessage?.target === 'import' && backupMessage.error ? 'set-note-error' : undefined} role="status">
               {backupBusy === 'import'
                 ? 'Opening backup…'
@@ -3480,8 +3421,8 @@ function App() {
 
         <button className="set-row danger" type="button" onClick={resetData}>
           <span className="set-main">
-            <strong>Reset workout data</strong>
-            <small>Delete history and edits</small>
+            <strong>Reset programs and history</strong>
+            <small>Restore the starter plan</small>
           </span>
           <Icon name="trash" />
         </button>
@@ -3551,6 +3492,8 @@ function App() {
         if (!await commitReplacement(update(committedRef.current))) return false
         stopRestTimer()
         setConfirmDialog(null)
+        setHistoryExercise(null)
+        setScreenState({ name: 'session', workoutId: session.workoutId, sessionId: session.id, readOnly: true })
         setWorkoutSummaryDialog({ sessionId: session.id, kind: 'ended-early', finishedAt })
       },
     })
@@ -3595,7 +3538,7 @@ function App() {
             ) : sessionStatus === 'ended-early' ? (
               <span className="ended-early">Ended early</span>
             ) : (
-              <span>{`${doneCount}/${slots.length} done`}</span>
+              <span>{`${doneCount}/${slots.length} logged`}</span>
             )}
           </div>
           {!readOnly && <div className="ws-head-actions">
@@ -3609,7 +3552,7 @@ function App() {
               <Icon name={editMode ? 'check' : 'edit'} />
             </button>
           </div>}
-          <div className="ws-rail" aria-label={`${doneCount} of ${slots.length} exercises done`}>
+          <div className="ws-rail" aria-label={`${doneCount} of ${slots.length} exercises logged`}>
             {slots.map(({ group }) => {
               const groupEntry = session.groupEntries[group.id]
               const result = groupEntry?.entries[group.activeVariantId]?.result
@@ -3729,7 +3672,9 @@ function App() {
           <span className="ws-dot" style={{ background: muscle }} aria-hidden="true" />
           <span className="ws-num">{numLabel}</span>
           <span className="ws-name">{variant.name}</span>
-          {isExpanded && !(readOnly && entry.result) ? (
+          {readOnly && !entry.result ? (
+            <span className="ws-meta">Not logged</span>
+          ) : isExpanded && !readOnly ? (
             <span className="ws-cat">
               {categoryLabel(variant.category)}
             </span>
@@ -3820,13 +3765,13 @@ function App() {
                     <button
                       className="ws-resultbtn done"
                       type="button"
-                      disabled={readOnly}
+                      disabled={readOnly || (entry.increaseDelta ?? 0) <= 0}
                       onClick={() => acceptIncrease(session.id, group.id, variant.id)}
                     >
                       Apply
                     </button>
                     <button
-                      className="ws-resultbtn failed"
+                      className="ws-resultbtn"
                       type="button"
                       disabled={readOnly}
                       onClick={() => cancelIncrease(session.id, group.id, variant.id)}
@@ -3837,7 +3782,7 @@ function App() {
                 </>
               ) : (
                 <>
-                  <div className="ws-step" aria-label={`${variant.name} weight`}>
+                  <div className="ws-step" hidden={readOnly && !entry.result} aria-label={`${variant.name} weight`}>
                     <button
                       className="ws-stepbtn"
                       type="button"
@@ -4295,11 +4240,7 @@ function App() {
           return template
         }
         const linkId = createId()
-        const firstIndex = Math.min(
-          template.groups.findIndex((group) => group.id === groupId),
-          template.groups.findIndex((group) => group.id === targetId),
-        )
-        const topmostId = template.groups[firstIndex]?.id
+        const topmostId = firstInWorkout(template, groupId, targetId)?.id
         return {
           ...template,
           groups: template.groups.map((group) =>
@@ -4418,11 +4359,12 @@ function App() {
   }
 
   // Accept the increase: add the chosen amount on top of last session's carried weight and return the
-  // card to its normal state. An unset amount counts as +0 (a deliberate "no change today").
+  // card to its normal state.
   const acceptIncrease = (sessionId: string, groupId: string, variantId: string) => {
     const source = dataRef.current.sessions.find(s => s.id === sessionId)
     const value = source && getEntry(source, groupId, variantId)
-    if (!value || parseWeight(value.weight + (value.increaseDelta ?? 0)) === null) {
+    if (!value?.increaseDelta || value.increaseDelta <= 0) return
+    if (parseWeight(value.weight + value.increaseDelta) === null) {
       setWeightDialog({ sessionId, groupId, variantId, value: '', increase: true, perHand: !!value?.perHand, error: 'The total weight is too large.' })
       return
     }
@@ -4805,8 +4747,8 @@ function App() {
 
   const resetData = () => {
     setConfirmDialog({
-      title: 'Reset workout data?',
-      message: 'This deletes workout history and routine changes. A protected copy is saved first.',
+      title: 'Reset programs and history?',
+      message: 'This deletes your programs and workout history and restores the starter plan. A protected copy is saved first.',
       confirmLabel: 'Reset',
       danger: true,
       onConfirm: async () => {
@@ -4849,6 +4791,8 @@ function App() {
     }
   }
 
+  const previousResultInfo = previousDialog && previousResultLabel(data, previousDialog)
+
   const renderScreen = () => {
     if (screen.name === 'global-history') {
       return renderHistory(sortedSessions, () => goBack({ name: 'main' }))
@@ -4868,8 +4812,8 @@ function App() {
               completedSessionIds={new Set(data.sessions.filter(isSessionFinished).map((session) => session.id))}
               programs={data.programs}
               activeProgramId={data.activeProgramId}
-              rangeOpen={progressRangeOpen}
-              onRangeChange={setProgressRangeOpen}
+              programOpen={progressProgramOpen}
+              onProgramChange={setProgressProgramOpen}
               exerciseId={screen.exercise?.id}
               onOpenExercise={(id, name) => navigate({ name: 'progress-analysis', exercise: { id, name } })}
               onOpenWorkout={({ sessionId, groupId, variantId }) => {
@@ -4935,7 +4879,7 @@ function App() {
         )}
         {previousDialog && (
           <Dialog title="Last attempt">
-            {previousResultLabel(data, previousDialog)}
+            {previousResultInfo}
             {editError && <p className="auth-error" role="alert">{editError}</p>}
             <div className="choice-list">
               <button className="choice done" type="button" onClick={() => setPreviousResult('success')}>
@@ -4948,7 +4892,7 @@ function App() {
               </button>
               <button className="choice" type="button" onClick={() => setPreviousResult('missing')}>
                 <Icon name="clock" size={18} />
-                <span>No attempt</span>
+                <span>{previousResultInfo ? 'Clear last result' : 'No attempt'}</span>
               </button>
             </div>
             <button className="choice-cancel" type="button" onClick={() => setPreviousDialog(null)}>
@@ -4956,45 +4900,7 @@ function App() {
             </button>
           </Dialog>
         )}
-        {linkDialog &&
-          (() => {
-            const workout = data.templates.find((template) => template.id === linkDialog.workoutId)
-            const source = workout?.groups.find((group) => group.id === linkDialog.groupId)
-            const candidates = (workout?.groups ?? []).filter(
-              (group) => group.id !== linkDialog.groupId && !group.linkId,
-            )
-            return (
-              <Dialog title="Link exercise">
-                <p className="dialog-help">
-                  Choose the exercise to swap with {source ? soleVariant(source).name : 'this exercise'}.
-                </p>
-                {candidates.length === 0 ? (
-                  <p className="dialog-help">No exercises available.</p>
-                ) : (
-                  <div className="choice-list">
-                    {candidates.map((group) => (
-                      <button
-                        key={group.id}
-                        className="choice"
-                        type="button"
-                        onClick={() => linkExercise(linkDialog.workoutId, linkDialog.groupId, group.id)}
-                      >
-                        <span
-                          className="ws-dot"
-                          style={{ background: muscleColor(soleVariant(group).category) }}
-                          aria-hidden="true"
-                        />
-                        <span>{soleVariant(group).name}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-                <button className="choice-cancel" type="button" onClick={() => setLinkDialog(null)}>
-                  Cancel
-                </button>
-              </Dialog>
-            )
-          })()}
+        {renderAlternativePicker()}
       </>
     )
   }
@@ -5011,7 +4917,7 @@ function App() {
             'This device could not save. Free some space and retry.'}</span>
           <div className="dialog-actions">
             {workoutDataLoadedSafely() && <button type="button" onClick={retryLocalSave}>{staleWorkoutTab() ? 'Reopen' : 'Retry'}</button>}
-            <button type="button" onClick={() => void exportData()}>Export backup</button>
+            <button type="button" onClick={() => void exportData()}>Save backup file</button>
           </div>
           {backupMessage?.target === 'export' && <span>{backupMessage.text}</span>}
         </div>
@@ -5060,25 +4966,6 @@ function App() {
           </div>
         </Dialog>
       )}
-      {workoutNameDialog && (
-        <Dialog title="Rename workout">
-          <label className="ex-field">
-            <span>Name</span>
-            <input
-              className="number-input text-input"
-              type="text"
-              maxLength={80}
-              value={workoutNameDialog.name}
-              onChange={(event) => setWorkoutNameDialog({ ...workoutNameDialog, name: event.target.value, error: '' })}
-            />
-          </label>
-          {workoutNameDialog.error && <p className="auth-error" role="alert">{workoutNameDialog.error}</p>}
-          <div className="dialog-actions">
-            <button type="button" onClick={() => setWorkoutNameDialog(null)}>Cancel</button>
-            <button className="primary-action" type="button" onClick={submitWorkoutNameDialog}>Save</button>
-          </div>
-        </Dialog>
-      )}
       {recoveryDialog &&
         (() => {
           if (recoveryDialog.mode === 'list') {
@@ -5104,7 +4991,7 @@ function App() {
                   : 'Saved on this device.'
             return (
               <Dialog title="Recovery copies">
-                <p className="dialog-help">Recent safety copies rotate: up to 20 copies or 20 MB. Protected copies stay until deleted.</p>
+                <p className="dialog-help">Keep up to 20 copies or 20 MB. Older copies are replaced automatically. Protected copies stay until deleted.</p>
                 <div className="account-status recovery-status">
                   <span className={`sync-status ${statusClass}`} aria-live="polite">
                     <i aria-hidden="true" />
@@ -5139,7 +5026,7 @@ function App() {
                         <strong>{recoveryReasonLabel(copy.reason)}</strong>
                         <span className="recovery-choice-meta">
                           <small>{formatAbsolute(copy.createdAt)}{cloudUser && !copy.owner ? ' · Device only' : ''}</small>
-                          {isProtectedRecoveryCopy(copy) ? <em>Protected</em> : <small>Rotating</small>}
+                          {isProtectedRecoveryCopy(copy) ? <em>Protected</em> : <small>Replaced automatically</small>}
                         </span>
                       </span>
                       <Icon name="forward" size={18} />
@@ -5178,7 +5065,7 @@ function App() {
                 <strong>{recoveryReasonLabel(copy.reason)}</strong>
                 <span>{formatAbsolute(copy.createdAt)}</span>
                 <small>
-                  {isProtectedRecoveryCopy(copy) ? 'Protected until deleted' : 'Rotates automatically'}
+                  {isProtectedRecoveryCopy(copy) ? 'Protected until deleted' : 'Replaced automatically'}
                 </small>
                 <small>
                   {programCount} {programCount === 1 ? 'program' : 'programs'} · {historyCount}{' '}
@@ -5389,7 +5276,7 @@ function App() {
                 ) : (
                   <span className="sync-status">
                     <i aria-hidden="true" />
-                    Not installed on this device
+                    Download Android app
                   </span>
                 )}
                 <div className="app-build-list">
@@ -5499,16 +5386,14 @@ function App() {
         </Dialog>
       )}
       {syncConflict && (
-        <Dialog title="Choose data">
-          <p className="dialog-help">The replaced copy is saved first. Your other device-only backups stay here.</p>
+        <Dialog title="Choose data" focusContainer>
+          <p className="dialog-help">The copy you choose replaces the other one. A recovery copy is saved first.</p>
           <div className="choice-list">
-            <button className="choice done" type="button" onClick={() => void resolveSyncConflict('account')}>
-              <Icon name="cloud" size={18} />
-              <span>Use account data<small className="copy-summary">{summaryOf(normalizeData(syncConflict.remote.data))}</small></span>
+            <button className="choice sync-copy" type="button" onClick={() => void resolveSyncConflict('account')}>
+              <span>Use account data<small className="copy-summary">{syncCopyTime(syncConflict.remoteUpdatedAt)}</small></span>
             </button>
-            <button className="choice" type="button" onClick={() => void resolveSyncConflict('device')}>
-              <Icon name="download" size={18} />
-              <span>Use device data<small className="copy-summary">{summaryOf(syncConflict.local)}</small></span>
+            <button className="choice sync-copy" type="button" onClick={() => void resolveSyncConflict('device')}>
+              <span>Use this device’s data<small className="copy-summary">{syncCopyTime(syncConflict.localUpdatedAt)}</small></span>
             </button>
           </div>
           <button className="choice-cancel" type="button" onClick={() => void cancelSyncConflict()}>
@@ -5533,7 +5418,7 @@ function App() {
                 </span>
               </div>
               <p className="workout-summary-copy">
-                <span>{doneCount}/{total} done</span>
+                <span>{doneCount}/{total} logged</span>
                 <span aria-hidden="true">·</span>
                 <button
                   className="workout-summary-duration"
@@ -5547,7 +5432,7 @@ function App() {
               </p>
               <div className="dialog-actions">
                 <button type="button" onClick={() => setWorkoutSummaryDialog(null)}>
-                  Stay
+                  {complete ? 'Stay' : 'Review workout'}
                 </button>
                 <button className="primary-action" type="button" onClick={returnToHome}>
                   Home
@@ -5568,11 +5453,11 @@ function App() {
               type="button"
               onClick={() => {
                 setHistoryOptionsSessionId(null)
-                openSession(historyOptionsSession.workoutId, historyOptionsSession.id, false)
+                openSession(historyOptionsSession.workoutId, historyOptionsSession.id, historyOptionsSession.id === currentWorkoutSession?.id)
               }}
             >
               <Icon name="forward" size={18} />
-              <span>Open workout</span>
+              <span>{historyOptionsSession.id === currentWorkoutSession?.id ? 'Resume workout' : 'View workout'}</span>
             </button>
             {historyOptionsSession.finishedAt !== undefined && historyOptionsSession.finishedAt > historyOptionsSession.createdAt && (
               <button className="choice" type="button" onClick={() => openDurationEditor(historyOptionsSession)}>
@@ -5676,19 +5561,17 @@ function EmptyState({ text }: { text: string }) {
   return <p className="empty-state">{text}</p>
 }
 
-function activeNames(program: WorkoutProgram, templates: WorkoutTemplate[]) {
-  return templates.filter(t => program.workoutIds.includes(t.id)).map(t => t.name.trim().toLowerCase())
-}
-
 function sameWorkouts(a: AppData, b: AppData) {
   const relevant = ({ scrollBySession: _scroll, expandedBySession: _expanded, ...workouts }: AppData) => canonicalRecoveryJson(workouts)
   return relevant(a) === relevant(b)
 }
 
-function summaryOf(data: AppData) {
-  const latest = data.sessions.reduce((date, s) => Math.max(date, s.createdAt), 0)
-  return [data.sessions.length + (data.sessions.length === 1 ? ' workout' : ' workouts'),
-    latest ? formatAbsolute(latest) : '', Object.keys(data.currentSessionByWorkout).length ? '1 open' : ''].filter(Boolean).join(' · ')
+function firstInWorkout(workout: WorkoutTemplate, a: string, b: string) {
+  return workout.groups.find(group => group.id === a || group.id === b)
+}
+
+function syncCopyTime(timestamp: number) {
+  return timestamp > 0 ? `Updated ${formatAbsolute(timestamp, true)}` : 'Update time unknown'
 }
 
 function previousResultLabel(data: AppData, dialog: PreviousDialog) {
@@ -5929,7 +5812,6 @@ type ProgramDialog =
   | { mode: 'create'; name: string; days: number; error: string }
   | { mode: 'rename'; programId: string; name: string; error: string }
 
-type WorkoutNameDialog = { programId: string; workoutId: string; name: string; error: string }
 
 let templatesRef: WorkoutTemplate[] = defaultWorkouts
 let currentSessionIdsRef = new Set<string>()
@@ -6167,7 +6049,7 @@ const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as cons
 // The last 28 days (4 rows × 7 columns), today first (top-left). Each day holds every session done
 // that day (latest first, matching the history list order) so the cell stacks their colours
 // top-down the same way. The session ids let a tap scroll to that day's entry.
-function buildTrackerDays(sessions: WorkoutSession[]): DayCell[] {
+function buildTrackerDays(sessions: WorkoutSession[], today: Date): DayCell[] {
   const byDay = new Map<string, DaySession[]>()
   for (const session of sessions) {
     const key = dayKey(session.createdAt)
@@ -6180,9 +6062,8 @@ function buildTrackerDays(sessions: WorkoutSession[]): DayCell[] {
     byDay.set(key, arr)
   }
 
-  const today = new Date()
   const days: DayCell[] = []
-  for (let i = 0; i < 28; i += 1) {
+  for (let i = 0; i < HISTORY_DAYS; i += 1) {
     const date = new Date(today)
     date.setDate(today.getDate() - i)
     const key = dayKey(date.getTime())
@@ -6338,7 +6219,7 @@ function formatMenuDate() {
 }
 
 // Weekday, day, month and time — e.g. "Tue 24 Jun, 19:40". Shown alongside the relative label.
-function formatAbsolute(timestamp: number) {
+function formatAbsolute(timestamp: number, includeSeconds = false) {
   return new Intl.DateTimeFormat(undefined, {
     year: new Date(timestamp).getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
     weekday: 'short',
@@ -6346,6 +6227,7 @@ function formatAbsolute(timestamp: number) {
     month: 'short',
     hour: '2-digit',
     minute: '2-digit',
+    second: includeSeconds ? '2-digit' : undefined,
   }).format(timestamp)
 }
 

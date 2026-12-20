@@ -2,10 +2,11 @@ import { useEffect, useId, useRef, type ReactNode } from 'react'
 
 type DialogProps = {
   title: string
+  focusContainer?: boolean
   children: ReactNode
 }
 
-export function Dialog({ title, children }: DialogProps) {
+export function Dialog({ title, children, focusContainer = false }: DialogProps) {
   const dialogRef = useRef<HTMLElement>(null)
   const titleId = useId()
 
@@ -22,7 +23,7 @@ export function Dialog({ title, children }: DialogProps) {
     const focusableSelector =
       'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
     const focusable = () => Array.from(dialog.querySelectorAll<HTMLElement>(focusableSelector))
-    const frame = window.requestAnimationFrame(() => focusable()[0]?.focus())
+    const frame = window.requestAnimationFrame(() => (focusContainer ? dialog : focusable()[0])?.focus())
 
     const keepFocusInside = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -40,7 +41,7 @@ export function Dialog({ title, children }: DialogProps) {
       }
       const first = controls[0]
       const last = controls[controls.length - 1]
-      if (event.shiftKey && document.activeElement === first) {
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog)) {
         event.preventDefault()
         last.focus()
       } else if (!event.shiftKey && document.activeElement === last) {
@@ -57,7 +58,7 @@ export function Dialog({ title, children }: DialogProps) {
       document.body.style.overflow = previousBodyOverflow
       previouslyFocused?.focus()
     }
-  }, [])
+  }, [focusContainer])
 
   return (
     <div className="dialog-backdrop" role="presentation">

@@ -452,14 +452,14 @@ function EditableExerciseItem(props: WorkoutEditorItem & { Icon: IconComponent }
                 <div className="ex-linked">
                   <span className="ex-linked-label">
                     <Icon name="repeat" size={15} />
-                    Linked to {linkedPartnerName}
+                    Paired with {linkedPartnerName}
                   </span>
                   <button className="ex-control-btn" type="button" onClick={props.onUnlink}>Unlink</button>
                 </div>
               ) : (
                 <button className="ex-control-btn" type="button" disabled={!canLink} onClick={props.onLink}>
                   <Icon name="repeat" size={15} />
-                  Link another exercise
+                  Set alternative
                 </button>
               )}
             </div>
@@ -467,7 +467,6 @@ function EditableExerciseItem(props: WorkoutEditorItem & { Icon: IconComponent }
             <div className="ex-danger">
               {variant.name.trim() && (
                 <button className="ex-control-btn" type="button" onClick={props.onReplace}>
-                  <Icon name="repeat" size={16} />
                   Replace exercise
                 </button>
               )}

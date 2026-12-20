@@ -1,26 +1,22 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {
-  HISTORY_PAGE_SIZE,
-  clampHistoryCount,
-  historyCountForIndex,
-  nextHistoryCount,
-} from '../src/historyPagination.ts'
+import { historyVisibleCount } from '../src/historyPagination.ts'
 
-test('history initially renders at most fifty workouts', () => {
-  assert.equal(HISTORY_PAGE_SIZE, 50)
-  assert.equal(clampHistoryCount(HISTORY_PAGE_SIZE, 12), 12)
-  assert.equal(clampHistoryCount(HISTORY_PAGE_SIZE, 120), 50)
+const today = new Date(2026, 3, 5, 15, 30)
+const cutoff = new Date(2026, 2, 9).getTime()
+const recent = { createdAt: cutoff }
+const older = { createdAt: cutoff - 1 }
+
+test('history includes today and the previous 27 local calendar days through midnight', () => {
+  assert.equal(historyVisibleCount([{ createdAt: today.getTime() }, recent, older], 0, today), 2)
+  assert.equal(historyVisibleCount(Array(73).fill(recent), 0, today), 73)
+  assert.equal(historyVisibleCount([], 0, today), 0)
 })
 
-test('older history loads in bounded pages without dropping data', () => {
-  assert.equal(nextHistoryCount(50, 120), 100)
-  assert.equal(nextHistoryCount(100, 120), 120)
-  assert.equal(nextHistoryCount(120, 120), 120)
-})
-
-test('tracker navigation reveals the page containing its target', () => {
-  assert.equal(historyCountForIndex(0, 140), 50)
-  assert.equal(historyCountForIndex(50, 140), 100)
-  assert.equal(historyCountForIndex(139, 140), 140)
+test('the first 28 days may be empty and earlier results load in batches of fifty', () => {
+  const sessions = Array.from({ length: 111 }, () => older)
+  assert.equal(historyVisibleCount(sessions, 0, today), 0)
+  assert.equal(historyVisibleCount(sessions, 1, today), 50)
+  assert.equal(historyVisibleCount([recent, ...sessions], 2, today), 101)
+  assert.equal(historyVisibleCount([recent, ...sessions], 3, today), 112)
 })

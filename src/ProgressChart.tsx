@@ -52,13 +52,6 @@ function formatChartDate(timestamp: number, includeYear = false) {
 
 const formatPointDate = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' }).format
 
-function changeLabel(points: ProgressSeries['points'], metric: ProgressMetric) {
-  const scale = metric === 'load' ? 100 : 10
-  const change = Math.round(points[points.length - 1].value * scale) - Math.round(points[0].value * scale)
-  if (change === 0) return 'No change'
-  return `${change > 0 ? '+' : '−'}${Math.abs(change) / scale} kg`
-}
-
 export function ProgressChart({ series, metric, onOpenWorkout }: {
   series: ProgressSeries
   metric: ProgressMetric
@@ -67,7 +60,7 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
   const points = series.points
   const [selectedId, setSelectedId] = useState<string>()
   const [listOpen, setListOpen] = useState(false)
-  const gesture = useRef<{ x: number; y: number; initialId?: string } | null>(null)
+  const gesture = useRef<{ x: number; y: number; initialId?: string; axis?: 'x' | 'y' } | null>(null)
   const weightLabel = (point: ProgressPoint) => `${point.load} kg ${point.perHand ? 'per hand' : 'total'}`
   const measureLabel = (point: ProgressPoint) => metric === 'load'
     ? weightLabel(point)
@@ -101,38 +94,62 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
   const chartLabel = metric === 'load' ? 'Logged weight' : 'Estimated one rep max'
   const latest = series.points[series.points.length - 1]
   const selected = points.find(point => point.sessionId === selectedId) ?? latest
-  const sameUnits = points.every(point => point.perHand === latest.perHand)
-  const change = latest.value - series.points[0].value
   const doneCount = points.filter((point) => point.result === 'success').length
   const failedCount = points.length - doneCount
   const path = series.points
     .map((point, index) => `${index === 0 || point.perHand !== points[index - 1].perHand ? 'M' : 'L'} ${x(point.createdAt)} ${y(point.value)}`)
     .join(' ')
 
-  // Thin only the markers. Keep every attempt in the line, touch targets and history.
+  // Selection never changes the plotted dots. For tight clusters prefer the more recent
+  // dot, keeping every attempt in the line, horizontal scrubbing and the list.
+  const dense = points.some((point, index) => index > 0 && x(point.createdAt) - x(points[index - 1].createdAt) < 11)
+  const radius = points.length === 1 ? 5 : dense ? 2.6 : 3.5
+  const gap = dense ? 7.5 : 11
   const markers: ProgressPoint[] = []
-  for (const point of points) {
-    if (point === selected) continue
-    const previous = markers[markers.length - 1]
-    if (points.length > 20 && (
-      Math.abs(x(selected.createdAt) - x(point.createdAt)) < 12 ||
-      (previous && x(point.createdAt) - x(previous.createdAt) < 12)
-    )) continue
-    markers.push(point)
+  for (let i = points.length - 1; i >= 0; i--) {
+    const point = points[i]
+    let overlaps = false
+    for (let j = markers.length - 1; j >= 0; j--) {
+      const dx = x(markers[j].createdAt) - x(point.createdAt)
+      if (dx >= gap) break
+      if (Math.hypot(dx, y(markers[j].value) - y(point.value)) < gap) {
+        overlaps = true
+        break
+      }
+    }
+    if (!overlaps) markers.push(point)
   }
-  markers.push(selected)
+  markers.reverse()
 
-  const inspect = (event: PointerEvent<SVGSVGElement>) => {
-    if (points.length < 2 || !event.isPrimary) return
+  const inspect = (event: PointerEvent<SVGSVGElement>, dragging: boolean) => {
     const rect = event.currentTarget.getBoundingClientRect()
-    const px = (event.clientX - rect.left) * CHART_WIDTH / rect.width
+    const scale = CHART_WIDTH / rect.width
+    const px = (event.clientX - rect.left) * scale
     const py = (event.clientY - rect.top) * CHART_HEIGHT / rect.height
+    const distance = (point: ProgressPoint) => Math.hypot(x(point.createdAt) - px, y(point.value) - py)
+    if (!dragging) {
+      const nearest = markers.reduce((a, b) => distance(a) < distance(b) ? a : b)
+      const hitRadius = event.pointerType === 'touch' ? 22 * scale : radius + (dense ? 0.75 : 1) * scale
+      if (distance(nearest) <= hitRadius) setSelectedId(nearest.sessionId)
+      return
+    }
     const nearest = points.reduce((best, point) => {
       const dx = Math.abs(x(point.createdAt) - px) - Math.abs(x(best.createdAt) - px)
-      if (dx === 0) return Math.abs(y(point.value) - py) < Math.abs(y(best.value) - py) ? point : best
+      if (dx === 0) return distance(point) < distance(best) ? point : best
       return dx < 0 ? point : best
     })
     setSelectedId(nearest.sessionId)
+  }
+
+  const trackGesture = (event: PointerEvent<SVGSVGElement>, releasing: boolean) => {
+    const start = gesture.current
+    if (!start || !event.isPrimary) return
+    const dx = Math.abs(event.clientX - start.x)
+    const dy = Math.abs(event.clientY - start.y)
+    if (!start.axis && Math.max(dx, dy) >= 5) start.axis = dx >= dy ? 'x' : 'y'
+    if (start.axis === 'x') inspect(event, true)
+    else if (!start.axis && releasing) inspect(event, false)
+    if (releasing) gesture.current = null
   }
 
   return (
@@ -144,17 +161,8 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
             gesture.current = { x: event.clientX, y: event.clientY, initialId: selectedId }
             event.currentTarget.setPointerCapture(event.pointerId)
           }}
-          onPointerMove={(event) => {
-            const start = gesture.current
-            if (!start || !event.isPrimary) return
-            const dx = Math.abs(event.clientX - start.x)
-            if (dx >= 5 && dx >= Math.abs(event.clientY - start.y)) inspect(event)
-          }}
-          onPointerUp={(event) => {
-            if (!event.isPrimary || !gesture.current) return
-            gesture.current = null
-            inspect(event)
-          }}
+          onPointerMove={(event) => trackGesture(event, false)}
+          onPointerUp={(event) => trackGesture(event, true)}
           onPointerCancel={(event) => {
             // Vertical page scrolling can start with a few pointer moves.
             if (!event.isPrimary || !gesture.current) return
@@ -184,7 +192,9 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
               {formatChartDate(tick.value, includeAxisYear)}
             </text>
           ))}
-          <g className="progress-series">
+          {selectedId && <line className="progress-selection" x1={x(selected.createdAt)} x2={x(selected.createdAt)}
+            y1={PLOT_TOP} y2={PLOT_BOTTOM} />}
+          <g className={dense ? 'progress-series dense' : 'progress-series'}>
             {points.length > 1 && <path className="progress-series-path" d={path} />}
             {markers.map((point) => (
               <circle
@@ -192,7 +202,7 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
                 key={point.sessionId}
                 cx={x(point.createdAt)}
                 cy={y(point.value)}
-                r={points.length === 1 || (selectedId && selected === point) ? 5 : 3.5}
+                r={radius}
               >
                 <title>{pointLabel(point)}</title>
               </circle>
@@ -206,12 +216,6 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
           <strong>{formatPointDate(selected.createdAt)}</strong>
           <span>{measureLabel(selected)} · <em className={selected.result === 'success' ? 'result-done' : 'result-failed'}>{selected.result === 'success' ? 'Done' : 'Failed'}</em></span>
         </span>
-        {selected === latest && points.length > 1 && sameUnits && <span className="progress-period-change">
-          <strong className={change > 0 ? 'up' : change < 0 ? 'down' : undefined}
-            aria-label={`Period change ${changeLabel(series.points, metric)}`}>
-            {changeLabel(series.points, metric)}
-          </strong>
-        </span>}
         <span className="progress-picker-chevron progress-latest-chevron" aria-hidden="true" />
       </button>
 
