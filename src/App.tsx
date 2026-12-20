@@ -4936,8 +4936,8 @@ function App() {
             />
           </label>
           {programDialog.mode === 'create' && (
-            <div className="program-dialog-days">
-              <span className="progress-filter-label">Days</span>
+            <div className="ex-field">
+              <span>Days</span>
               <div className="ex-segment program-day-count" role="group" aria-label="Program days">
                 {Array.from({ length: MAX_PROGRAM_DAYS }, (_, index) => index + 1).map((days) => (
                   <button

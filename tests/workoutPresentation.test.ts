@@ -121,8 +121,12 @@ test('muscle colors stay separate from UI status colors', () => {
   }
 })
 
-test('quiet small text meets normal-text contrast on card surfaces', () => {
-  assert.ok(contrastRatio(themeColor('--quiet'), themeColor('--surface')) >= 4.5)
+test('small labels stay readable on cards, nested cards and editor fields', () => {
+  for (const surface of ['--surface', '--surface-2']) {
+    assert.ok(contrastRatio(themeColor('--quiet'), themeColor(surface)) >= 4.5)
+    assert.ok(contrastRatio(themeColor('--danger-text'), themeColor(surface)) >= 4.5)
+  }
+  assert.ok(contrastRatio(themeColor('--muted'), themeColor('--surface-3')) >= 4.5)
 })
 
 test('filled action labels and category text meet normal-text contrast', () => {

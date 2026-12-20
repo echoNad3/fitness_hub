@@ -92,7 +92,7 @@
 }
 
 .progress-picker-option.selected {
-  color: var(--accent-text);
+  color: var(--accent-on-soft);
   background: var(--accent-soft);
   border-color: var(--accent-line);
 }
@@ -356,7 +356,7 @@
 }
 
 .result-done { color: var(--success); font-style: normal; }
-.result-failed { color: var(--danger); font-style: normal; }
+.result-failed { color: var(--danger-text); font-style: normal; }
 
 .progress-latest-chevron {
   transform: translateX(-2px) rotate(-45deg);

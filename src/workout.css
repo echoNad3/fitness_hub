@@ -155,8 +155,7 @@
     background-color 180ms ease,
     border-color 180ms ease,
     border-radius 180ms ease,
-    box-shadow 180ms ease,
-    opacity 180ms ease;
+    box-shadow 180ms ease;
 }
 
 .ws-item.open {
@@ -166,8 +165,9 @@
   box-shadow: var(--shadow);
 }
 
-.ws-item.is-done:not(.open) {
-  opacity: 0.6;
+/* De-emphasize the name without fading the result badge or exercise number. */
+.ws-item.is-done:not(.open) .ws-item-head {
+  color: var(--muted);
 }
 
 .ws-item-head {
@@ -286,6 +286,7 @@
 
 .ws-guide {
   width: 100%;
+  min-height: var(--tap);
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   gap: 9px;
@@ -565,7 +566,8 @@
   display: flex;
   align-items: center;
   gap: 9px;
-  color: var(--muted);
+  color: var(--white-82);
+  font-size: var(--fs-label);
   font-weight: var(--fw-semibold);
 }
 

@@ -352,6 +352,15 @@ test('home, dialogs, settings, and workout stay usable on phone layouts', async 
   await expectNoHorizontalOverflow(page)
   await page.getByRole('button', { name: 'Close', exact: true }).click()
 
+  await page.getByRole('button', { name: /Account Sign in/ }).click()
+  const signIn = page.getByRole('dialog', { name: 'Sign in' })
+  const accountTargets = signIn.locator('.pw-toggle, .auth-switch')
+  await expect(accountTargets).toHaveCount(3)
+  expect(await accountTargets.evaluateAll(buttons =>
+    buttons.every(button => button.clientWidth >= 48 && button.clientHeight >= 48),
+  )).toBe(true)
+  await signIn.getByRole('button', { name: 'Cancel' }).click()
+
   await page.getByRole('button', { name: /Settings Backups and other/ }).click()
   await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible()
   await expectNoHorizontalOverflow(page)
@@ -386,6 +395,7 @@ test('home, dialogs, settings, and workout stay usable on phone layouts', async 
 
   const attemptGuidance = page.locator('.ws-guide').first()
   await expect(attemptGuidance).toContainText('No previous attempt.')
+  await expect(attemptGuidance).toHaveCSS('min-height', '48px')
   await attemptGuidance.click()
   const attemptDialog = page.getByRole('dialog', { name: 'Last attempt' })
   await expect(attemptDialog.getByRole('button', { name: 'No attempt' })).toBeVisible()
@@ -499,10 +509,11 @@ test('numeric workout controls do not overlap and blank weight cannot erase a sa
   await editor.evaluate(async element => {
     await Promise.all(element.getAnimations().map(animation => animation.finished))
   })
-  const boxes = await editor.locator('.ws-editor-row button, .target-number').evaluateAll((controls) =>
+  const boxes = await editor.locator('.set-stepper button, .set-stepper input, .ex-segment button').evaluateAll((controls) =>
     controls.map((control) => { const r = control.getBoundingClientRect(); return { x: r.x, y: r.y, right: r.right, bottom: r.bottom, width: r.width, height: r.height } }),
   )
-  expect(boxes).toHaveLength(6)
+  // Two sets/reps steppers, the rest time stepper and the weight type buttons.
+  expect(boxes).toHaveLength(6 + 4 + 2)
   for (let i = 0; i < boxes.length; i++) {
     expect(boxes[i].width).toBeGreaterThanOrEqual(48)
     expect(boxes[i].height).toBeGreaterThanOrEqual(48)
@@ -649,6 +660,14 @@ test('programs can be built, edited, activated, and deleted safely', async ({ pa
 
   await page.getByRole('button', { name: 'New program' }).click()
   const newProgram = page.getByRole('dialog', { name: 'New program' })
+  const fieldStyles = await newProgram.locator('.ex-field > span').evaluateAll(labels =>
+    labels.map(label => {
+      const { fontSize, fontWeight, color, textTransform } = getComputedStyle(label)
+      return { fontSize, fontWeight, color, textTransform }
+    }),
+  )
+  expect(fieldStyles).toHaveLength(2)
+  expect(fieldStyles[1]).toEqual(fieldStyles[0])
   await newProgram.getByRole('textbox', { name: 'Name' }).fill('Three day')
   await newProgram.getByRole('button', { name: '3', exact: true }).click()
   await newProgram.getByRole('button', { name: 'Create' }).click()

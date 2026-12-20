@@ -453,7 +453,7 @@ label.choice:focus-within {
 .recovery-choice-meta em {
   flex: 0 0 auto;
   padding: 2px 6px;
-  color: var(--accent-text);
+  color: var(--accent-on-soft);
   background: var(--accent-soft);
   border: 1px solid var(--accent-line);
   border-radius: 999px;
@@ -522,14 +522,14 @@ label.choice:focus-within {
 
 .pw-field input {
   width: 100%;
-  padding-right: 48px;
+  padding-right: var(--tap);
 }
 
 .pw-toggle {
   position: absolute;
   top: 0;
   right: 0;
-  width: 46px;
+  width: var(--tap);
   height: 100%;
   display: grid;
   place-items: center;
