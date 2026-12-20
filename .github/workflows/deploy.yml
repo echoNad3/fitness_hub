@@ -18,7 +18,8 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # The locked Playwright build supports Ubuntu 24.04. Newer images can lack its Chromium binary.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
