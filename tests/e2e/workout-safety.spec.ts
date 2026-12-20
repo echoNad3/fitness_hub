@@ -185,7 +185,7 @@ test('swapping a logged exercise requires explicitly clearing its result', async
   await expect(page.locator('.ws-item.open .ws-item-head')).toContainText('Done')
 })
 
-test('a newly saved exercise stays above the timer and its controls fit', async ({ page }) => {
+async function saveExerciseAboveTimer(page: Page, delayBack = false) {
   await start(page)
   await button(page, 'Edit workout').click()
   await button(page, 'Add exercise').click()
@@ -195,9 +195,21 @@ test('a newly saved exercise stays above the timer and its controls fit', async 
   await button(page, 'Save changes').click()
   await expect(name).toHaveAttribute('aria-invalid', 'true')
   await name.fill('Lat pulldown')
+  if (delayBack) {
+    // Let the workout position its new row before the browser finishes closing the editor.
+    await page.evaluate(() => {
+      const back = history.back.bind(history)
+      history.back = () => {
+        history.back = back
+        window.setTimeout(back, 150)
+      }
+      window.addEventListener('popstate', () => { document.body.dataset.editorClosed = 'true' }, { once: true })
+    })
+  }
   await button(page, 'Save changes').click()
   await expect(page.locator('.ws-item.open .ws-name')).toHaveText('Lat pulldown')
   await button(page, /Rest timer Start/).click()
+  if (delayBack) await expect(page.locator('body')).toHaveAttribute('data-editor-closed', 'true')
   await expect.poll(() => page.evaluate(() => {
     const buttons = document.querySelector('.ws-item.open .ws-result')!.getBoundingClientRect()
     const dock = document.querySelector('.ws-dock')!.getBoundingClientRect()
@@ -205,6 +217,15 @@ test('a newly saved exercise stays above the timer and its controls fit', async 
   })).toBeGreaterThan(0)
   await expect(button(page, '+10s')).toBeInViewport({ ratio: 1 })
   await expect(button(page, 'Stop')).toBeInViewport({ ratio: 1 })
+}
+
+test('a newly saved exercise stays above the timer and its controls fit', async ({ page }) => {
+  await saveExerciseAboveTimer(page)
+})
+
+test('a late Back event cannot hide saved exercise buttons behind the timer', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await saveExerciseAboveTimer(page, true)
 })
 
 test('old WebView can clone and start, changing a program without saving is harmless', async ({ page }) => {

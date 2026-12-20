@@ -2248,6 +2248,9 @@ function App() {
 
   const beginDraft = () => {
     if (commitLock.current) return
+    // The workout positions its active row when the editor closes. A delayed history.back()
+    // could otherwise restore the pre-edit scroll offset over that row's new position.
+    if (screen.name === 'session') window.history.scrollRestoration = 'manual'
     const base = committedRef.current
     editSnapshotRef.current = base
     draftRef.current = base
