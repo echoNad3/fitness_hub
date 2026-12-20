@@ -282,9 +282,21 @@
 
 /* Danger footer: the destructive delete, separated so it can't be fat-fingered. */
 .ex-danger {
+  display: grid;
+  gap: var(--space-2);
   margin-top: 6px;
   padding-top: 14px;
   border-top: 1px solid var(--line);
+}
+
+.ex-name[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.ex-name-error {
+  color: var(--danger-copy);
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-medium);
 }
 
 .ws-editor-remove {

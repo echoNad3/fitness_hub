@@ -1,5 +1,5 @@
 import { parseWeight } from './workoutValues'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ComponentType, CSSProperties } from 'react'
 import {
   DndContext,
@@ -39,6 +39,7 @@ export type WorkoutEditorItem = {
   hidden: boolean
   linkedPartnerName?: string
   isExpanded: boolean
+  checkName: boolean
   canRemove: boolean
   canLink: boolean
   canToggleHidden: boolean
@@ -47,6 +48,7 @@ export type WorkoutEditorItem = {
   onVariant: (patch: Partial<ExerciseVariant>) => void
   onRest: (value: number) => void
   onRemove: () => void
+  onReplace: () => void
   onToggleHidden: () => void
   onLink: () => void
   onUnlink: () => void
@@ -64,17 +66,33 @@ const blurOnEnter = (event: { key: string; currentTarget: HTMLInputElement }) =>
 
 function VariantFields({
   variant,
+  checkName,
   onPatch,
   onWeightValidity,
   Icon,
 }: {
   variant: ExerciseVariant
+  checkName: boolean
   onWeightValidity: (valid: boolean) => void
   onPatch: (patch: Partial<ExerciseVariant>) => void
   Icon: IconComponent
 }) {
   const { name, category, setup, sets, reps, weight, perHand } = variant
-  const [nameDraft, setNameDraft] = useState<string | null>(null)
+  const missingName = checkName && !name.trim()
+  const nameInput = useRef<HTMLInputElement>(null)
+  // An added or replaced row starts blank. Wait for the previous editor to collapse
+  // and the confirmation dialog to return focus before placing the name in view.
+  useEffect(() => {
+    const field = nameInput.current
+    if (!field || field.value) return
+    const timer = window.setTimeout(() => {
+      if (!field.value && field.closest('.ws-item.open')) {
+        field.focus({ preventScroll: true })
+        field.scrollIntoView({ block: 'center' })
+      }
+    }, 210)
+    return () => window.clearTimeout(timer)
+  }, [])
   const [setupDraft, setSetupDraft] = useState<string | null>(null)
   const [noteDraft, setNoteDraft] = useState<string | null>(null)
   const [weightDraft, setWeightDraft] = useState<string | null>(null)
@@ -120,18 +138,6 @@ function VariantFields({
     return true
   }
 
-  const commitName = () => {
-    if (nameDraft === null) return
-    const nextName = nameDraft.trim()
-    if (!nextName) {
-      void haptics.reject()
-      setNameDraft(null)
-      return
-    }
-    if (nextName !== name) onPatch({ name: nextName })
-    setNameDraft(null)
-  }
-
   const commitSetup = () => {
     if (setupDraft === null) return
     const nextSetup = setupDraft.trim()
@@ -164,16 +170,20 @@ function VariantFields({
       <label className="ex-field">
         <span>Name</span>
         <input
-          className="ws-editor-input"
+          className="ws-editor-input ex-name"
+          ref={nameInput}
           type="text"
           maxLength={80}
-          value={nameDraft ?? name}
-          onFocus={() => setNameDraft(name)}
-          onChange={(event) => setNameDraft(event.target.value)}
-          onBlur={commitName}
+          value={name}
+          required
+          aria-invalid={missingName}
+          aria-describedby={missingName ? `name-error-${variant.id}` : undefined}
+          onChange={event => onPatch({ name: event.target.value })}
+          onBlur={() => { if (name !== name.trim()) onPatch({ name: name.trim() }) }}
           onKeyDown={blurOnEnter}
         />
       </label>
+      {missingName && <small className="ex-name-error" id={`name-error-${variant.id}`} role="alert">Enter an exercise name.</small>}
 
       <div className="ex-field">
         <span>Muscle group</span>
@@ -373,7 +383,7 @@ function EditableExerciseItem(props: WorkoutEditorItem & { Icon: IconComponent }
         <button className="ws-edit-open" type="button" aria-expanded={isExpanded} onClick={props.onToggle}>
           <span className="ws-dot" style={{ background: 'var(--muscle-color)' }} aria-hidden="true" />
           <span className="ws-edit-open-main">
-            <strong>{variant.name}</strong>
+            <strong>{variant.name.trim() || 'New exercise'}</strong>
             <small>
               {categoryLabel(variant.category)} · {variant.sets}×{variant.reps} · rest {formatTimerDuration(restSeconds)}
               {linkedPartnerName && ` · ⇄ ${linkedPartnerName}`}
@@ -387,7 +397,7 @@ function EditableExerciseItem(props: WorkoutEditorItem & { Icon: IconComponent }
       <div className="ws-item-body" aria-hidden={!isExpanded} inert={!isExpanded}>
         <div className="ws-item-body-inner">
           <div className="ws-editor">
-            <VariantFields variant={variant} onPatch={props.onVariant} onWeightValidity={props.onWeightValidity} Icon={Icon} />
+            <VariantFields key={variant.id} variant={variant} checkName={props.checkName} onPatch={props.onVariant} onWeightValidity={props.onWeightValidity} Icon={Icon} />
 
             <div className="ex-field ex-slot-rest">
               <span>Rest time</span>
@@ -455,6 +465,12 @@ function EditableExerciseItem(props: WorkoutEditorItem & { Icon: IconComponent }
             </div>
 
             <div className="ex-danger">
+              {variant.name.trim() && (
+                <button className="ex-control-btn" type="button" onClick={props.onReplace}>
+                  <Icon name="repeat" size={16} />
+                  Replace exercise
+                </button>
+              )}
               <button className="ws-editor-remove" type="button" disabled={!canRemove} onClick={props.onRemove}>
                 <Icon name="trash" size={18} />
                 Delete exercise

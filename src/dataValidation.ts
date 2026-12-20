@@ -122,6 +122,9 @@ function isWorkoutTemplate(value: unknown) {
   }
 
   if (!value.groups.some(group => !group.hidden)) return false
+  if (value.needsExerciseName !== undefined && (value.needsExerciseName !== true ||
+    value.groups.length !== 1 || value.groups[0].variants.length !== 1 ||
+    value.groups[0].variants[0].name !== 'New exercise')) return false
   const groupIds = value.groups.map((group) => group.id as string)
   if (new Set(groupIds).size !== groupIds.length) {
     return false
@@ -264,6 +267,7 @@ function isSessionExercise(value: unknown) {
     (value.perHand === undefined || typeof value.perHand === 'boolean') &&
     (value.result === undefined || value.result === 'success' || value.result === 'failure') &&
     (value.increaseResolved === undefined || typeof value.increaseResolved === 'boolean') &&
+    (value.increaseBase === undefined || isFiniteNonNegative(value.increaseBase)) &&
     (value.increaseDelta === undefined || isFiniteNonNegative(value.increaseDelta))
   )
 }
@@ -299,6 +303,7 @@ function isWorkoutSession(value: unknown) {
     (value.workoutName === undefined || isStringWithin(value.workoutName, MAX_WORKOUT_NAME_LENGTH, false)) &&
     (value.workoutSnapshot === undefined ||
       (isRecord(value.workoutSnapshot) &&
+        !value.workoutSnapshot.needsExerciseName &&
         isWorkoutTemplate(value.workoutSnapshot) &&
         value.workoutSnapshot.id === value.workoutId)) &&
     isRecord(value.groupEntries) &&

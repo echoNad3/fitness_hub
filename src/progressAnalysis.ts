@@ -92,6 +92,8 @@ type ProgressSession = {
 
 export type ProgressPoint = {
   sessionId: string
+  groupId: string
+  variantId: string
   createdAt: number
   value: number
   load: number
@@ -233,6 +235,8 @@ export function buildProgressSeries(
         }
         current.points.push({
           sessionId: session.id,
+          groupId: group.id,
+          variantId: variant.id,
           createdAt: session.createdAt,
           value,
           load,

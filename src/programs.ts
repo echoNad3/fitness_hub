@@ -21,6 +21,8 @@ export type WorkoutTemplate = {
   id: string
   name: string
   groups: ExerciseGroup[]
+  // Older saves require a valid starter slot even for a day that hasn't been set up.
+  needsExerciseName?: true
 }
 
 export type WorkoutProgram = {
@@ -160,16 +162,10 @@ export function migrateSessionPrograms<T extends SessionLike>(
   })
 }
 
-export function createBlankWorkout(
-  index: number,
-  restSeconds: number,
-  createId: () => string,
-): WorkoutTemplate {
-  const workoutId = createId()
-  const exerciseId = createId()
-  const variant: ExerciseVariant = {
+export function newExercise(exerciseId: string): ExerciseVariant {
+  return {
     id: exerciseId,
-    name: 'New exercise',
+    name: '',
     category: 'CHEST',
     setup: '',
     sets: 3,
@@ -178,13 +174,23 @@ export function createBlankWorkout(
     perHand: false,
     lastResult: 'missing',
   }
+}
+
+export function createBlankWorkout(
+  index: number,
+  restSeconds: number,
+  createId: () => string,
+): WorkoutTemplate {
+  const workoutId = createId()
+  const exerciseId = createId()
   return {
     id: workoutId,
     name: workoutNameForIndex(index),
+    needsExerciseName: true,
     groups: [{
       id: exerciseId,
       activeVariantId: exerciseId,
-      variants: [variant],
+      variants: [{ ...newExercise(exerciseId), name: 'New exercise' }],
       restSeconds: clampRestValue(restSeconds),
     }],
   }

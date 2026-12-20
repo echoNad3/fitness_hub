@@ -388,13 +388,15 @@ test('home, dialogs, settings, and workout stay usable on phone layouts', async 
   await expectNoHorizontalOverflow(page)
 
   const attemptGuidance = page.locator('.ws-guide').first()
-  await expect(attemptGuidance).toContainText('Last attempt:')
+  await expect(attemptGuidance).toContainText('No previous attempt.')
   await attemptGuidance.click()
   const attemptDialog = page.getByRole('dialog', { name: 'Last attempt' })
   await expect(attemptDialog.getByRole('button', { name: 'No attempt' })).toBeVisible()
   await attemptDialog.getByRole('button', { name: 'Cancel', exact: true }).click()
 
   await page.locator('.ws-item-head').nth(3).click()
+  await page.locator('.ws-item.open .ws-guide').click()
+  await attemptDialog.getByRole('button', { name: 'Done' }).click()
   await expect(page.getByRole('button', { name: 'Apply', exact: true })).toHaveClass(/\bdone\b/)
   await expect(page.getByRole('button', { name: 'Keep weight', exact: true })).toHaveClass(/\bfailed\b/)
   await page.locator('.ws-item-head').first().click()
@@ -657,6 +659,9 @@ test('programs can be built, edited, activated, and deleted safely', async ({ pa
 
   await page.getByRole('button', { name: /Workout Push 1 exercise/ }).click()
   await expect(page.getByRole('region', { name: 'Workout Push exercises' })).toBeVisible()
+  await expect(page.getByRole('textbox', { name: 'Name' })).toHaveValue('')
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect(page.getByText('Enter an exercise name.')).toBeVisible()
   await page.getByRole('textbox', { name: 'Name' }).fill('Bench press')
   await page.getByRole('button', { name: 'Save changes' }).click()
   await page.getByRole('button', { name: 'Use program' }).click()
@@ -754,6 +759,38 @@ test('large histories render in fast pages without changing totals', async ({ pa
   await expect(page.getByRole('button', { name: /Show older workouts 100 of 120 shown/ })).toBeVisible()
 })
 
+test('a saved result hidden by an old swap opens in the right History row', async ({ page }) => {
+  await expect.poll(() => page.evaluate(async () => (await import('/src/workoutStorage.ts')).getWorkoutDataRaw())).not.toBeNull()
+  await page.evaluate(async () => {
+    const stored = JSON.parse((await import('/src/workoutStorage.ts')).getWorkoutDataRaw()!)
+    const snapshot = stored.templates[1]
+    const fly = snapshot.groups[3]
+    fly.hidden = true
+    snapshot.groups[4].hidden = false
+    const createdAt = Date.now() - 86400000
+    localStorage.setItem('fitness-hub-v1', JSON.stringify({
+      sessions: [{
+        id: 'legacy-swap', workoutId: snapshot.id, createdAt, finishedAt: createdAt + 600000,
+        endedEarly: true, workoutSnapshot: snapshot,
+        groupEntries: {
+          [fly.id]: {
+            activeVariantId: fly.activeVariantId,
+            entries: { [fly.activeVariantId]: { weight: 8.75, result: 'failure' } },
+          },
+        },
+      }],
+    }))
+  })
+  await page.reload()
+  await page.getByRole('button', { name: /Progress Stats/ }).click()
+  await page.getByRole('button', { name: /Cable Fly/ }).click()
+  await page.locator('.progress-latest-attempt').click()
+  await expect(page.locator('.ws-item.open .ws-name')).toHaveText('Cable Fly')
+  await expect(page.locator('.ws-item.open .ws-item-head')).toContainText('Failed')
+  await expect(page.locator('.ws-item.open')).toContainText('8.75 kg')
+  await expect(page.locator('.ws-item.open')).toBeInViewport({ ratio: 1 })
+})
+
 test('progress keeps load and estimated 1RM attempts aligned on phone layouts', async ({ page }, testInfo) => {
   await page.evaluate(async () => {
     const now = Date.now()
@@ -831,11 +868,11 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await page.getByRole('button', { name: /Progress Stats and exercises/ }).click()
 
   await expect(page.getByRole('heading', { name: 'Progress', exact: true })).toBeVisible()
-  const [summaryBox, chartBox] = await Promise.all([
+  const [summaryBox, listBox] = await Promise.all([
     page.locator('.progress-summary').boundingBox(),
-    page.locator('.progress-card').boundingBox(),
+    page.locator('.progress-list').boundingBox(),
   ])
-  expect(summaryBox!.y).toBeLessThan(chartBox!.y)
+  expect(listBox!.y).toBeLessThan(summaryBox!.y)
   await expect(page.getByRole('button', { name: /Progress range: Current program, All history/ })).toBeVisible()
   await expect(page.getByRole('button', { name: /Progress range: Current program, All history/ })).toContainText('Program & date range')
   await expect(page.locator('.progress-summary select, .progress-card select')).toHaveCount(0)
@@ -865,24 +902,27 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await expect(programPicker.getByRole('button', { name: 'Apply' })).toBeVisible()
   await programPicker.getByRole('button', { name: 'Cancel' }).click()
 
-  const [summaryTriggerBox, exerciseTriggerBox] = await Promise.all([
-    page.locator('.progress-summary-trigger').boundingBox(),
-    page.locator('.progress-exercise-trigger').boundingBox(),
-  ])
-  expect(summaryTriggerBox).not.toBeNull()
-  expect(exerciseTriggerBox).not.toBeNull()
-  expect(summaryTriggerBox!.height).toBe(exerciseTriggerBox!.height)
-
-  await page.getByRole('button', { name: /Exercise:/ }).click()
-  const exercisePicker = page.getByRole('dialog', { name: 'Choose exercise' })
-  await expect(exercisePicker.locator('.progress-picker-option')).toHaveCount(3)
-  await expect(exercisePicker.getByText('Chest', { exact: true })).toBeVisible()
-  await expect(exercisePicker.getByText('Back', { exact: true })).toBeVisible()
-  await expect(exercisePicker.getByRole('button', { name: /Incline Dumbbell Press/ })).toHaveAttribute('aria-pressed', 'true')
-  await expect(exercisePicker.locator('.progress-picker-option.selected')).toHaveCount(1)
-  await expect(exercisePicker.locator('.progress-picker-radio, .progress-picker-check')).toHaveCount(0)
-  await exercisePicker.getByRole('button', { name: 'Incline Dumbbell Press' }).click()
-  await expect(page.locator('.progress-exercise-trigger')).toContainText('3 attempts')
+  const list = page.locator('.progress-list')
+  const press = list.getByRole('button', { name: /Incline Dumbbell Press/ })
+  const fly = list.getByRole('button', { name: /Cable Fly/ })
+  const back = page.getByRole('button', { name: 'Back to Progress' })
+  await expect(page.locator('.progress-exercise-trigger, .progress-chart')).toHaveCount(0)
+  await expect(list.locator('.progress-row')).toHaveText(['Incline Dumbbell Press', 'Machine Row', 'Cable Fly'])
+  await expect(list.locator('.progress-preview')).toHaveCount(3)
+  await expect(press.getByRole('img')).toHaveAccessibleName('36 kg per hand · Failed')
+  await expect(fly.getByRole('img')).toHaveAccessibleName('9 kg · Done')
+  await expectNoHorizontalOverflow(page)
+  await page.screenshot({ path: testInfo.outputPath('progress-list.png'), fullPage: true })
+  await press.click()
+  await expect(page.getByRole('heading', { name: 'Incline Dumbbell Press' })).toBeVisible()
+  await expect(page.locator('.progress-context')).toContainText('3 attempts')
+  const styles = await page.locator('.progress-point').evaluateAll(nodes => nodes.map(node => {
+    const { fill, stroke } = getComputedStyle(node)
+    return { fill, stroke }
+  }))
+  expect(styles[0].fill).toBe(styles[0].stroke)
+  expect(styles[2].stroke).toBe(styles[0].stroke)
+  expect(styles[2].fill).not.toBe(styles[2].stroke)
   await expect(page.locator('.progress-series-path')).toHaveCount(1)
   await expect(page.locator('.progress-point')).toHaveCount(3)
   await expect(page.locator('.progress-point.failed')).toHaveCount(1)
@@ -893,6 +933,18 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await expect(page.getByRole('img', { name: /3 attempts: 2 done, 1 failed/ })).toBeVisible()
   await expect(page.locator('.progress-latest-attempt')).toContainText('36 kg per hand · Failed')
   await expect(page.locator('.progress-latest-attempt')).not.toContainText('8 reps')
+  await page.locator('.progress-point').nth(1).click()
+  await expect(page.locator('.progress-latest-main > small')).toHaveText('Selected attempt')
+  await expect(page.locator('.progress-latest-attempt')).toContainText('34 kg per hand · Done')
+  await expect(page.locator('.progress-period-change')).toHaveCount(0)
+  const firstPoint = await page.locator('.progress-point').first().boundingBox()
+  const lastPoint = await page.locator('.progress-point.failed').boundingBox()
+  await page.mouse.move(firstPoint!.x, firstPoint!.y)
+  await page.mouse.down()
+  await page.mouse.move(lastPoint!.x, firstPoint!.y, { steps: 6 })
+  await expect(page.locator('.progress-latest-attempt')).toContainText('36 kg per hand · Failed')
+  await page.mouse.up()
+  await expect(page.locator('.progress-latest-attempt')).toContainText('36 kg per hand · Failed')
   await page.getByText('View previous attempts').click()
   await expect(page.locator('.progress-attempt-list button')).toHaveCount(2)
   await expect(page.locator('.progress-attempt-list button').first()).toContainText('34 kg per hand')
@@ -909,40 +961,47 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await expectNoHorizontalOverflow(page)
   await page.screenshot({ path: testInfo.outputPath('progress-estimated-1rm.png'), fullPage: true })
 
-  await page.getByRole('button', { name: /Exercise: Incline Dumbbell Press/ }).click()
-  await page.getByRole('dialog', { name: 'Choose exercise' }).getByRole('button', { name: 'Cable Fly' }).click()
+  await back.click()
+  await fly.click()
   await expect(page.locator('.progress-chart')).toHaveCount(1)
   await expect(page.locator('.progress-point')).toHaveCount(1)
   await expect(page.locator('.progress-latest-main > small')).toHaveText('Latest attempt')
   await expect(page.locator('.progress-latest-attempt')).toContainText('12.3 kg total')
   await expect(page.getByText('View previous attempts')).toHaveCount(0)
 
-  await page.getByRole('button', { name: /Exercise: Cable Fly/ }).click()
-  await page.getByRole('dialog', { name: 'Choose exercise' }).getByRole('button', { name: 'Incline Dumbbell Press' }).click()
+  await back.click()
 
   await page.getByRole('button', { name: /Progress range: Current program/ }).click()
   await page.getByRole('button', { name: 'Last 3 months' }).click()
   await page.getByRole('dialog', { name: 'Progress range' }).getByRole('button', { name: 'Apply' }).click()
+  await expect(fly.locator('.progress-preview')).toHaveCount(0)
+  await press.click()
   await expect(page.locator('.progress-point')).toHaveCount(2)
   await expect(page.locator('.progress-series-path')).toHaveCount(1)
 
-  await page.getByRole('button', { name: /Exercise: Incline Dumbbell Press/ }).click()
-  await page.getByRole('dialog', { name: 'Choose exercise' }).getByRole('button', { name: 'Cable Fly' }).click()
-  await expect(page.locator('.progress-exercise-trigger')).toContainText('0 attempts')
+  await back.click()
+  await fly.click()
+  await expect(page.locator('.progress-context')).toContainText('0 attempts')
   await expect(page.getByRole('img', { name: /No attempts in this range/ })).toBeVisible()
   await expect(page.locator('.progress-empty-chart')).toContainText('No attempts in this range.')
-
-  await page.getByRole('button', { name: /Exercise: Cable Fly/ }).click()
-  await page.getByRole('dialog', { name: 'Choose exercise' }).getByRole('button', { name: 'Incline Dumbbell Press' }).click()
+  await page.getByRole('button', { name: 'Show all history' }).click()
+  await expect(page.locator('.progress-point')).toHaveCount(1)
+  await back.click()
+  await page.getByRole('button', { name: /Progress range: Current program/ }).click()
+  await page.getByRole('button', { name: 'Last 3 months' }).click()
+  await page.getByRole('dialog', { name: 'Progress range' }).getByRole('button', { name: 'Apply' }).click()
 
   await page.getByRole('button', { name: 'Back to Home' }).click()
   await expect(page.getByRole('heading', { name: 'Fitness Hub' })).toBeVisible()
   await expectNoHorizontalOverflow(page)
   await page.getByRole('button', { name: /Progress Stats and exercises/ }).click()
-  await expect(page.getByRole('button', { name: /Exercise: Incline Dumbbell Press/ })).toBeVisible()
+  await expect(list).toBeVisible()
+  await press.click()
   await expect(page.getByRole('button', { name: 'Estimated 1RM' })).toHaveAttribute('aria-pressed', 'true')
   await expect(page.locator('.progress-point')).toHaveCount(2)
   await page.locator('.progress-latest-attempt').click()
   await expect(page.locator('.ws-screen')).toBeVisible()
+  await expect(page.locator('.ws-item.open .ws-name')).toHaveText('Incline Dumbbell Press')
+  await expect(page.locator('.ws-item.open .ws-item-head')).toContainText('Failed')
   await expect(page.getByRole('button', { name: 'End workout early' })).toHaveCount(0)
 })

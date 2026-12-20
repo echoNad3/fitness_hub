@@ -26,9 +26,11 @@ test('result streak counts matching past attempts and resets when the result cha
   assert.deepEqual(resultStreak(['success', 'failure', 'failure'], undefined), { result: 'success', count: 1 })
 })
 
-test('result streak treats the editable baseline as the attempt before saved history', () => {
+test('baseline guidance never inflates a streak of logged results', () => {
   assert.deepEqual(resultStreak([], 'success'), { result: 'success', count: 1 })
-  assert.deepEqual(resultStreak(['success'], 'success'), { result: 'success', count: 2 })
+  assert.deepEqual(resultStreak(['success'], 'success'), { result: 'success', count: 1 })
+  assert.deepEqual(resultStreak(['failure'], 'failure'), { result: 'failure', count: 1 })
+  assert.deepEqual(resultStreak(['failure', 'failure'], 'failure'), { result: 'failure', count: 2 })
   assert.deepEqual(resultStreak(['success', 'failure'], 'success'), { result: 'success', count: 1 })
 })
 
@@ -38,6 +40,16 @@ test('result guidance adds a multiplier and plural only from the second matching
   assert.equal(resultGuidance({ result: 'success', count: 3 }), 'Last attempts: done x3. Increase today.')
   assert.equal(resultGuidance({ result: 'failure', count: 1 }), 'Last attempt: failed. Repeat today.')
   assert.equal(resultGuidance({ result: 'failure', count: 2 }), 'Last attempts: failed x2. Repeat today.')
+})
+
+test('weight guidance follows the decision and any later manual adjustment', () => {
+  const done = { result: 'success' as const, count: 2 }
+  const choice = { weight: 33.25, increaseBase: 32, increaseResolved: true }
+  assert.equal(resultGuidance(done, choice), 'Increased by 1.25 kg.')
+  assert.equal(resultGuidance(done, { ...choice, weight: 32 }), 'Weight kept.')
+  assert.equal(resultGuidance(done, { ...choice, weight: 30.75 }), 'Decreased by 1.25 kg.')
+  assert.equal(resultGuidance(done, { ...choice, increaseBase: undefined }), 'Weight set.')
+  assert.equal(resultGuidance(done, { ...choice, increaseResolved: false }), 'Last attempts: done x2. Increase today.')
 })
 
 test('auto-advance chooses the next unfinished exercise only', () => {

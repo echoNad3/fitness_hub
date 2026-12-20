@@ -11,7 +11,8 @@ export function toggleResult(current: WorkoutResult | undefined, requested: Work
 }
 
 // Count the latest run of matching results. Results are newest-first and only include past
-// attempts where this exercise was actually logged. The baseline precedes all saved attempts.
+// attempts where this exercise was actually logged. A baseline can supply guidance on the
+// first visit, but older starter plans also supplied one. Never count it as another workout.
 export function resultStreak(
   results: WorkoutResult[],
   baseline: WorkoutResult | undefined,
@@ -29,20 +30,27 @@ export function resultStreak(
     count += 1
   }
 
-  if (count === results.length && baseline === latest) {
-    count += 1
-  }
-
-  return { result: latest, count }
+  return { result: latest, count: count || 1 }
 }
 
-export function resultGuidance(streak: WorkoutResultStreak) {
+export function resultGuidance(
+  streak: WorkoutResultStreak,
+  entry?: { weight: number; increaseResolved?: boolean; increaseBase?: number },
+) {
   if (!streak.result) {
     return "No previous attempt. Choose today's weight."
   }
 
   const multiplier = streak.count >= 2 ? ` x${streak.count}` : ''
   const attemptWord = streak.count >= 2 ? 'attempts' : 'attempt'
+
+  if (streak.result === 'success' && entry?.increaseResolved) {
+    // Older open sessions did not save the starting weight.
+    if (entry.increaseBase === undefined) return 'Weight set.'
+    const change = Math.round(entry.weight * 100) - Math.round(entry.increaseBase * 100)
+    if (!change) return 'Weight kept.'
+    return `${change > 0 ? 'Increased' : 'Decreased'} by ${Math.abs(change) / 100} kg.`
+  }
 
   return streak.result === 'success'
     ? `Last ${attemptWord}: done${multiplier}. Increase today.`

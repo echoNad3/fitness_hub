@@ -10,8 +10,7 @@
   border-radius: var(--radius-card);
 }
 
-.progress-summary-trigger,
-.progress-exercise-trigger {
+.progress-summary-trigger {
   width: 100%;
   height: 68px;
   padding: var(--space-3);
@@ -28,15 +27,13 @@
   cursor: pointer;
 }
 
-.progress-summary-trigger > span:first-child,
-.progress-exercise-trigger > span:first-child {
+.progress-summary-trigger > span:first-child {
   display: grid;
   gap: var(--space-1);
   min-width: 0;
 }
 
-.progress-summary-trigger strong,
-.progress-exercise-trigger strong {
+.progress-summary-trigger strong {
   font-size: var(--fs-label);
   font-weight: var(--fw-semibold);
   overflow: hidden;
@@ -49,14 +46,12 @@
   font-weight: var(--fw-bold);
 }
 
-.progress-summary-trigger small,
-.progress-exercise-trigger small {
+.progress-summary-trigger small {
   color: var(--muted);
   font-size: var(--fs-meta);
 }
 
-.progress-summary-trigger small,
-.progress-exercise-trigger small {
+.progress-summary-trigger small {
   display: block;
   overflow: hidden;
   white-space: nowrap;
@@ -77,17 +72,11 @@
   transform: translateY(-2px) rotate(45deg);
 }
 
-.progress-summary-trigger:focus-visible,
-.progress-exercise-trigger:focus-visible {
+.progress-summary-trigger:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 
-.progress-exercise-trigger:disabled {
-  color: var(--quiet);
-  opacity: 1;
-  cursor: default;
-}
 
 .progress-range-options,
 .progress-range-section {
@@ -106,8 +95,7 @@
   gap: var(--space-2);
 }
 
-.progress-range-section > strong,
-.progress-exercise-group > strong {
+.progress-range-section > strong {
   color: var(--quiet);
   font-size: var(--fs-caption);
   font-weight: var(--fw-bold);
@@ -115,25 +103,9 @@
   text-transform: uppercase;
 }
 
-.progress-range-section .progress-picker-options,
-.progress-exercise-group .progress-picker-options {
+.progress-range-section .progress-picker-options {
   max-height: none;
   overflow: visible;
-}
-
-.progress-exercise-groups {
-  max-height: min(62dvh, 500px);
-  padding: var(--space-1);
-  display: grid;
-  gap: var(--space-4);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-
-.progress-exercise-group {
-  min-width: 0;
-  display: grid;
-  gap: var(--space-2);
 }
 
 .progress-picker-options {
@@ -171,28 +143,70 @@
   border-color: var(--accent-line);
 }
 
-.progress-picker-option > span:first-child {
-  min-width: 0;
+.progress-picker-option > span {
+  overflow-wrap: anywhere;
+}
+
+.progress-list {
   display: grid;
-  gap: var(--space-1);
-  overflow: hidden;
+  padding-inline: var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
 }
 
-.progress-picker-option strong,
-.progress-picker-option small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.progress-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(68px, 22vw, 88px);
+  align-items: center;
+  gap: var(--space-4);
+  min-height: 76px;
+  padding: var(--space-4) 0;
+  background: transparent;
+  border: 0;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-body);
+  font-weight: var(--fw-semibold);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  text-align: left;
+  cursor: pointer;
 }
 
-.progress-picker-option strong {
-  font-size: var(--fs-label);
+.progress-row + .progress-row {
+  border-top: 1px solid var(--line);
 }
 
-.progress-picker-option small {
+.progress-row:active {
+  color: var(--accent-text);
+}
+
+.progress-row:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: var(--space-1);
+  border-radius: var(--radius-control);
+}
+
+.progress-preview {
+  width: 100%;
+  display: block;
+}
+
+.progress-context,
+.progress-row small {
+  display: block;
   color: var(--muted);
   font-size: var(--fs-meta);
   font-weight: var(--fw-medium);
+}
+
+.progress-context {
+  text-align: center;
+}
+
+.progress-title {
+  overflow-wrap: anywhere;
 }
 
 .progress-period {
@@ -211,6 +225,12 @@
   overflow: visible;
 }
 
+.progress-chart.interactive {
+  touch-action: pan-y pinch-zoom;
+  user-select: none;
+  cursor: crosshair;
+}
+
 .progress-grid-line {
   stroke: var(--line);
   stroke-width: 1;
@@ -219,6 +239,7 @@
 
 .progress-series-path {
   fill: none;
+  stroke: var(--accent-text);
   stroke-width: 2.2;
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -226,13 +247,19 @@
 }
 
 .progress-point {
+  fill: var(--accent-text);
+  stroke: var(--accent-text);
   stroke-width: 2;
   vector-effect: non-scaling-stroke;
 }
 
+.progress-point.failed {
+  fill: var(--surface);
+}
+
 .progress-chart text {
-  fill: var(--quiet);
-  font-size: var(--fs-caption);
+  fill: var(--muted);
+  font-size: var(--fs-meta);
   font-weight: var(--fw-semibold);
 }
 
@@ -433,7 +460,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .progress-summary-trigger,
-  .progress-exercise-trigger,
   .progress-picker-option {
     transition: none;
   }

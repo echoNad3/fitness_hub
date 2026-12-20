@@ -1,6 +1,6 @@
+import { useRef, useState, type PointerEvent } from 'react'
 import type { ProgressMetric, ProgressPoint, ProgressSeries } from './progressAnalysis'
 import { formatProgressValue } from './progressAnalysis'
-import { muscleColor } from './workoutPresentation'
 
 const CHART_WIDTH = 320
 const CHART_HEIGHT = 224
@@ -50,9 +50,7 @@ function formatChartDate(timestamp: number, includeYear = false) {
   ).format(timestamp)
 }
 
-function formatPointDate(timestamp: number) {
-  return new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' }).format(timestamp)
-}
+const formatPointDate = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' }).format
 
 function changeLabel(points: ProgressSeries['points'], metric: ProgressMetric) {
   const scale = metric === 'load' ? 100 : 10
@@ -64,9 +62,12 @@ function changeLabel(points: ProgressSeries['points'], metric: ProgressMetric) {
 export function ProgressChart({ series, metric, onOpenWorkout }: {
   series: ProgressSeries
   metric: ProgressMetric
-  onOpenWorkout: (sessionId: string) => void
+  onOpenWorkout: (point: ProgressPoint) => void
 }) {
   const points = series.points
+  const [selectedId, setSelectedId] = useState<string>()
+  const [listOpen, setListOpen] = useState(false)
+  const gesture = useRef<{ x: number; y: number; initialId?: string } | null>(null)
   const weightLabel = (point: ProgressPoint) => `${point.load} kg ${point.perHand ? 'per hand' : 'total'}`
   const measureLabel = (point: ProgressPoint) => metric === 'load'
     ? weightLabel(point)
@@ -99,19 +100,67 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
         ]
   const chartLabel = metric === 'load' ? 'Logged weight' : 'Estimated one rep max'
   const latest = series.points[series.points.length - 1]
+  const selected = points.find(point => point.sessionId === selectedId) ?? latest
   const sameUnits = points.every(point => point.perHand === latest.perHand)
   const change = latest.value - series.points[0].value
   const doneCount = points.filter((point) => point.result === 'success').length
   const failedCount = points.length - doneCount
-  const color = muscleColor(series.category)
   const path = series.points
     .map((point, index) => `${index === 0 || point.perHand !== points[index - 1].perHand ? 'M' : 'L'} ${x(point.createdAt)} ${y(point.value)}`)
     .join(' ')
 
+  // Thin only the markers. Keep every attempt in the line, touch targets and history.
+  const markers: ProgressPoint[] = []
+  for (const point of points) {
+    if (point === selected) continue
+    const previous = markers[markers.length - 1]
+    if (points.length > 20 && (
+      Math.abs(x(selected.createdAt) - x(point.createdAt)) < 12 ||
+      (previous && x(point.createdAt) - x(previous.createdAt) < 12)
+    )) continue
+    markers.push(point)
+  }
+  markers.push(selected)
+
+  const inspect = (event: PointerEvent<SVGSVGElement>) => {
+    if (points.length < 2 || !event.isPrimary) return
+    const rect = event.currentTarget.getBoundingClientRect()
+    const px = (event.clientX - rect.left) * CHART_WIDTH / rect.width
+    const py = (event.clientY - rect.top) * CHART_HEIGHT / rect.height
+    const nearest = points.reduce((best, point) => {
+      const dx = Math.abs(x(point.createdAt) - px) - Math.abs(x(best.createdAt) - px)
+      if (dx === 0) return Math.abs(y(point.value) - py) < Math.abs(y(best.value) - py) ? point : best
+      return dx < 0 ? point : best
+    })
+    setSelectedId(nearest.sessionId)
+  }
+
   return (
     <>
       <svg
-          className="progress-chart"
+          className={points.length > 1 ? 'progress-chart interactive' : 'progress-chart'}
+          onPointerDown={(event) => {
+            if (!event.isPrimary || event.button !== 0 || points.length < 2) return
+            gesture.current = { x: event.clientX, y: event.clientY, initialId: selectedId }
+            event.currentTarget.setPointerCapture(event.pointerId)
+          }}
+          onPointerMove={(event) => {
+            const start = gesture.current
+            if (!start || !event.isPrimary) return
+            const dx = Math.abs(event.clientX - start.x)
+            if (dx >= 5 && dx >= Math.abs(event.clientY - start.y)) inspect(event)
+          }}
+          onPointerUp={(event) => {
+            if (!event.isPrimary || !gesture.current) return
+            gesture.current = null
+            inspect(event)
+          }}
+          onPointerCancel={(event) => {
+            // Vertical page scrolling can start with a few pointer moves.
+            if (!event.isPrimary || !gesture.current) return
+            setSelectedId(gesture.current.initialId)
+            gesture.current = null
+          }}
           viewBox={`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`}
           role="img"
           aria-label={`${series.name} ${chartLabel.toLowerCase()} chart. ${points.length} attempts: ${doneCount} done, ${failedCount} failed.`}
@@ -136,16 +185,14 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
             </text>
           ))}
           <g className="progress-series">
-            {points.length > 1 && <path className="progress-series-path" d={path} stroke={color} />}
-            {series.points.map((point) => (
+            {points.length > 1 && <path className="progress-series-path" d={path} />}
+            {markers.map((point) => (
               <circle
                 className={`progress-point${point.result === 'failure' ? ' failed' : ''}`}
                 key={point.sessionId}
                 cx={x(point.createdAt)}
                 cy={y(point.value)}
-                r={3.5}
-                fill={point.result === 'failure' ? 'var(--surface)' : color}
-                stroke={color}
+                r={points.length === 1 || (selectedId && selected === point) ? 5 : 3.5}
               >
                 <title>{pointLabel(point)}</title>
               </circle>
@@ -153,13 +200,13 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
           </g>
         </svg>
 
-      <button className="progress-latest-attempt" type="button" onClick={() => onOpenWorkout(latest.sessionId)}>
+      <button className="progress-latest-attempt" type="button" onClick={() => onOpenWorkout(selected)}>
         <span className="progress-latest-main">
-          <small>Latest attempt</small>
-          <strong>{formatPointDate(latest.createdAt)}</strong>
-          <span>{measureLabel(latest)} · <em className={latest.result === 'success' ? 'result-done' : 'result-failed'}>{latest.result === 'success' ? 'Done' : 'Failed'}</em></span>
+          <small>{selected === latest ? 'Latest attempt' : 'Selected attempt'}</small>
+          <strong>{formatPointDate(selected.createdAt)}</strong>
+          <span>{measureLabel(selected)} · <em className={selected.result === 'success' ? 'result-done' : 'result-failed'}>{selected.result === 'success' ? 'Done' : 'Failed'}</em></span>
         </span>
-        {points.length > 1 && sameUnits && <span className="progress-period-change">
+        {selected === latest && points.length > 1 && sameUnits && <span className="progress-period-change">
           <strong className={change > 0 ? 'up' : change < 0 ? 'down' : undefined}
             aria-label={`Period change ${changeLabel(series.points, metric)}`}>
             {changeLabel(series.points, metric)}
@@ -168,17 +215,17 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
         <span className="progress-picker-chevron progress-latest-chevron" aria-hidden="true" />
       </button>
 
-      {points.length > 1 && <details className="progress-attempts">
-        <summary><span>View previous attempts</span><span className="progress-picker-chevron" aria-hidden="true" /></summary>
-        <div className="progress-attempt-list">
-          {points.slice(0, -1).reverse().map((point) => (
-            <button type="button" key={point.sessionId} onClick={() => onOpenWorkout(point.sessionId)}>
+      {points.length > 1 && <details className="progress-attempts" onToggle={event => setListOpen(event.currentTarget.open)}>
+        <summary><span>{selected === latest ? 'View previous attempts' : 'View other attempts'}</span><span className="progress-picker-chevron" aria-hidden="true" /></summary>
+        {listOpen && <div className="progress-attempt-list">
+          {points.filter(point => point !== selected).reverse().map((point) => (
+            <button type="button" key={point.sessionId} onClick={() => onOpenWorkout(point)}>
               <span><strong>{formatPointDate(point.createdAt)}</strong><small>{measureLabel(point)}</small></span>
               <em className={point.result === 'success' ? 'result-done' : 'result-failed'}>{point.result === 'success' ? 'Done' : 'Failed'}</em>
               <span className="progress-picker-chevron" aria-hidden="true" />
             </button>
           ))}
-        </div>
+        </div>}
       </details>}
     </>
   )

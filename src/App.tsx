@@ -110,6 +110,7 @@ import {
   MAX_PROGRAM_DAYS,
   MAX_PROGRAMS,
   migrateSessionPrograms,
+  newExercise,
   MIN_PROGRAM_DAYS,
   normalizeProgramState,
   programForWorkout,
@@ -135,6 +136,7 @@ type SessionExercise = {
   // the "Increase weight by?" prompt before any amount is chosen).
   increaseResolved?: boolean
   increaseDelta?: number
+  increaseBase?: number
 }
 
 type SessionGroup = {
@@ -174,7 +176,7 @@ type AppData = {
 type Screen =
   | { name: 'main' }
   | { name: 'global-history' }
-  | { name: 'progress-analysis' }
+  | { name: 'progress-analysis'; exercise?: { id: string; name: string } }
   | { name: 'programs' }
   | { name: 'program'; programId: string }
   | { name: 'settings' }
@@ -277,7 +279,7 @@ const defaultWorkouts: WorkoutTemplate[] = [
         reps: 8,
         weight: 32,
         perHand: true,
-        lastResult: 'failure',
+        lastResult: 'missing',
       }, 110),
       singleExercise({
         id: 'chest-supported-row-machine',
@@ -288,7 +290,7 @@ const defaultWorkouts: WorkoutTemplate[] = [
         reps: 10,
         weight: 46.25,
         perHand: false,
-        lastResult: 'failure',
+        lastResult: 'missing',
       }, 110),
       singleExercise({
         id: 'cable-lateral-raise',
@@ -299,7 +301,7 @@ const defaultWorkouts: WorkoutTemplate[] = [
         reps: 15,
         weight: 2.5,
         perHand: false,
-        lastResult: 'failure',
+        lastResult: 'missing',
       }, 80),
       singleExercise({
         id: 'technogym-preacher-curl-machine',
@@ -310,7 +312,7 @@ const defaultWorkouts: WorkoutTemplate[] = [
         reps: 12,
         weight: 15,
         perHand: false,
-        lastResult: 'success',
+        lastResult: 'missing',
       }, 80),
       singleExercise({
         id: 'overhead-cable-triceps-extension',
@@ -321,7 +323,7 @@ const defaultWorkouts: WorkoutTemplate[] = [
         reps: 12,
         weight: 12.5,
         perHand: false,
-        lastResult: 'failure',
+        lastResult: 'missing',
       }, 80),
       singleExercise({
         id: 'ab-wheel',
@@ -332,7 +334,7 @@ const defaultWorkouts: WorkoutTemplate[] = [
         reps: 10,
         weight: 0,
         perHand: false,
-        lastResult: 'failure',
+        lastResult: 'missing',
       }, 80),
     ],
   },
@@ -349,7 +351,7 @@ const defaultWorkouts: WorkoutTemplate[] = [
         reps: 8,
         weight: 16.25,
         perHand: false,
-        lastResult: 'failure',
+        lastResult: 'missing',
       }, 110),
       singleExercise({
         id: 'technogym-lat-pulldown',
@@ -360,7 +362,7 @@ const defaultWorkouts: WorkoutTemplate[] = [
         reps: 10,
         weight: 46.25,
         perHand: false,
-        lastResult: 'failure',
+        lastResult: 'missing',
       }, 110),
       singleExercise({
         id: 'overhead-db-shoulder-press',
@@ -371,7 +373,7 @@ const defaultWorkouts: WorkoutTemplate[] = [
         reps: 8,
         weight: 20,
         perHand: true,
-        lastResult: 'failure',
+        lastResult: 'missing',
       }, 80),
       singleExercise(
         {
@@ -383,7 +385,7 @@ const defaultWorkouts: WorkoutTemplate[] = [
           reps: 12,
           weight: 7.5,
           perHand: false,
-          lastResult: 'failure',
+          lastResult: 'missing',
         },
         80,
         { linkId: 'link-chest-fly' },
@@ -398,7 +400,7 @@ const defaultWorkouts: WorkoutTemplate[] = [
           reps: 11,
           weight: 10,
           perHand: false,
-          lastResult: 'success',
+          lastResult: 'missing',
         },
         80,
         { linkId: 'link-chest-fly', hidden: true },
@@ -413,7 +415,7 @@ const defaultWorkouts: WorkoutTemplate[] = [
           reps: 12,
           weight: 2.5,
           perHand: false,
-          lastResult: 'failure',
+          lastResult: 'missing',
         },
         80,
         { linkId: 'link-reverse-fly' },
@@ -428,7 +430,7 @@ const defaultWorkouts: WorkoutTemplate[] = [
           reps: 11,
           weight: 10,
           perHand: false,
-          lastResult: 'success',
+          lastResult: 'missing',
         },
         80,
         { linkId: 'link-reverse-fly', hidden: true },
@@ -442,7 +444,7 @@ const defaultWorkouts: WorkoutTemplate[] = [
         reps: 10,
         weight: 0,
         perHand: false,
-        lastResult: 'failure',
+        lastResult: 'missing',
       }, 80),
     ],
   },
@@ -816,6 +818,7 @@ function App() {
   )
   const [screen, setScreenState] = useState<Screen>(loadScreen)
   const [screenStack, setScreenStack] = useState<Screen[]>([])
+  const [historyExercise, setHistoryExercise] = useState<{ groupId: string; variantId?: string } | null>(null)
   const [weightDialog, setWeightDialog] = useState<WeightDialog | null>(null)
   const [previousDialog, setPreviousDialog] = useState<PreviousDialog | null>(null)
   const [linkDialog, setLinkDialog] = useState<LinkDialog | null>(null)
@@ -833,6 +836,7 @@ function App() {
     danger?: boolean
     warning?: boolean
     onConfirm: () => boolean | void | Promise<boolean | void>
+    onDiscardEmpty?: () => Promise<boolean>
     onCancel?: () => void
   } | null>(null)
   const [workoutSummaryDialog, setWorkoutSummaryDialog] = useState<WorkoutSummaryDialog | null>(null)
@@ -849,7 +853,7 @@ function App() {
   const [passwordDialog, setPasswordDialog] = useState<PasswordDialog | null>(null)
   const [programDialog, setProgramDialog] = useState<ProgramDialog | null>(null)
   const [workoutNameDialog, setWorkoutNameDialog] = useState<WorkoutNameDialog | null>(null)
-  const [progressPicker, setProgressPicker] = useState<ProgressPicker | null>(null)
+  const [progressRangeOpen, setProgressRangeOpen] = useState(false)
   const [editingProgramWorkoutId, setEditingProgramWorkoutId] = useState<string | null>(null)
   const [plannerExpandedId, setPlannerExpandedId] = useState('')
   // When this device last completed a successful sync — shown on the home account row.
@@ -888,6 +892,7 @@ function App() {
   const unsaved = useRef(false)
   const [editError, setEditError] = useState('')
   const invalidWeights = useRef(new Set<string>())
+  const [checkNames, setCheckNames] = useState(false)
   const [editingBusy, setEditingBusy] = useState(false)
   const authGeneration = useRef(0)
   const accountGeneration = useRef(0)
@@ -912,6 +917,7 @@ function App() {
   const previousScreenNameRef = useRef<Screen['name'] | null>(null)
   const backupInputRef = useRef<HTMLInputElement>(null)
   const scrollTimer = useRef<number | null>(null)
+  const sessionScreen = useRef<HTMLElement>(null)
   const pulseTimer = useRef<number | null>(null)
   const downloadStartedAtRef = useRef<number | null>(null)
   const downloadReadyTimerRef = useRef<number | null>(null)
@@ -958,7 +964,7 @@ function App() {
     startDialogOpen ||
     programDialog !== null ||
     workoutNameDialog !== null ||
-    progressPicker !== null
+    progressRangeOpen
   const overlayCount = (editMode ? 1 : 0) + (dialogOpen ? 1 : 0)
   const editModeRef = useRef(editMode)
   editModeRef.current = editMode
@@ -1916,6 +1922,8 @@ function App() {
       return
     }
 
+    // Reviewing a past attempt must not move the active workout's saved position.
+    if (screen.readOnly) return
     const savedY = scrollPositionsRef.current[screen.sessionId] ?? 0
     const restoreId = window.setTimeout(() => window.scrollTo({ top: savedY }), 0)
 
@@ -1947,6 +1955,24 @@ function App() {
     }
   }, [screen])
 
+  // Sticky elements still cover the viewport used by scrollIntoView. Include safe areas
+  // and a possible two-line notification warning in the space reserved around each row.
+  useEffect(() => {
+    const root = sessionScreen.current
+    const header = root?.querySelector<HTMLElement>('.ws-header')
+    const dock = root?.querySelector<HTMLElement>('.ws-dock')
+    if (!root || !header) return
+    const measure = () => {
+      root.style.setProperty('--header-height', header.offsetHeight + 'px')
+      root.style.setProperty('--dock-height', (dock?.offsetHeight ?? 0) + 'px')
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(header)
+    if (dock) observer.observe(dock)
+    return () => observer.disconnect()
+  }, [screen, editMode])
+
   // Smoothly bring the active exercise into view when it changes — e.g. after Done/Failed
   // auto-advances to the next pending exercise, or when expanding a different one. Skips the first
   // run per session so it doesn't fight the saved-scroll restore on entry.
@@ -1955,19 +1981,25 @@ function App() {
       expandedRef.current = null
       return
     }
-    const expanded = data.expandedBySession[screen.sessionId] ?? null
+    const expanded = (screen.readOnly ? historyExercise?.groupId : data.expandedBySession[screen.sessionId]) ?? null
     const previous = expandedRef.current
-    expandedRef.current = expanded
-    if (expanded && previous !== null && previous !== expanded) {
+    // Saving a tall editor remounts the shorter workout row, even when its id is unchanged.
+    const target = editMode ? `edit:${expanded}` : expanded
+    expandedRef.current = target
+    if (expanded && (screen.readOnly || previous !== null) && previous !== target) {
       // Wait for the expand/collapse height animation to settle, then scroll only if the item isn't
       // already on screen (block:'nearest'). 'center' moved the view on every tap — even when the
       // item was visible — and fought the growing card, which read as jitter on a near-fitting list.
       const id = window.setTimeout(() => {
-        document.getElementById(`exercise-${expanded}`)?.scrollIntoView({ behavior: scrollBehavior(), block: 'nearest' })
-      }, scrollBehavior() === 'instant' ? 0 : 210)
+        const row = document.getElementById(`exercise-${expanded}`)
+        if (row?.querySelector<HTMLInputElement>('.ex-name')?.value === '') return
+        row?.scrollIntoView({
+          behavior: previous === null ? 'instant' : scrollBehavior(), block: 'nearest',
+        })
+      }, previous === null || scrollBehavior() === 'instant' ? 0 : 210)
       return () => window.clearTimeout(id)
     }
-  }, [data.expandedBySession, screen])
+  }, [data.expandedBySession, screen, historyExercise, editMode])
 
   useEffect(() => {
     return () => {
@@ -2256,6 +2288,7 @@ function App() {
     draftRef.current = null
     editSnapshotRef.current = null
     invalidWeights.current.clear()
+    setCheckNames(false)
     setEditError('')
     setDraft(null)
     setEditDirty(false)
@@ -2276,8 +2309,22 @@ function App() {
   }
 
   const openProgramWorkoutEditor = (workout: WorkoutTemplate) => {
-    if (programsLocked) return
+    if (programsLocked || commitLock.current) return
     beginDraft()
+    if (workout.needsExerciseName) {
+      // Only a named exercise is committed. Cancelling leaves the day unconfigured.
+      const { needsExerciseName: _pending, ...day } = workout
+      const first = day.groups[0]
+      const configured = {
+        ...day, groups: [
+          { ...first, variants: first.variants.map(variant => ({ ...variant, name: '' })) },
+          ...day.groups.slice(1),
+        ],
+      }
+      setData(current => ({
+        ...current, templates: current.templates.map(t => t.id === day.id ? configured : t),
+      }))
+    }
     setEditingProgramWorkoutId(workout.id)
     setPlannerExpandedId(workout.groups[0]?.id ?? '')
   }
@@ -2292,6 +2339,20 @@ function App() {
     const base = editSnapshotRef.current
     const currentDraft = draftRef.current
     if (!base || !currentDraft || confirmBusyRef.current) return
+    const workoutId = screen.name === 'session' ? screen.workoutId : editingProgramWorkoutId
+    const unnamed = currentDraft.templates.find(t => t.id === workoutId)?.groups.find(g => !soleVariant(g).name.trim())
+    if (unnamed) {
+      setCheckNames(true)
+      if (screen.name === 'session') expandExercise(screen.sessionId, unnamed.id)
+      else setPlannerExpandedId(unnamed.id)
+      requestAnimationFrame(() => {
+        const field = document.getElementById(`exercise-${unnamed.id}`)?.querySelector<HTMLInputElement>('.ex-name')
+        field?.focus({ preventScroll: true })
+        field?.scrollIntoView({ block: 'center' })
+      })
+      void haptics.reject()
+      return
+    }
     if (invalidWeights.current.size) { void haptics.reject(); return }
     if (!editDirtyRef.current && !isMeaningfulChange(base, currentDraft)) { discardDraft(); return }
     confirmBusyRef.current = true
@@ -2315,40 +2376,6 @@ function App() {
       discardDraft()
       void haptics.confirm()
     } finally { setEditingBusy(false); confirmBusyRef.current = false }
-  }
-
-  const addProgramExercise = (workoutId: WorkoutId) => {
-    const variantId = createId()
-    const variant: ExerciseVariant = {
-      id: variantId,
-      name: 'New exercise',
-      category: 'CHEST',
-      setup: '',
-      sets: 3,
-      reps: 10,
-      weight: 0,
-      perHand: false,
-      lastResult: 'missing',
-    }
-    setEditDirty(true)
-    setData((current) => ({
-      ...current,
-      templates: current.templates.map((template) =>
-        template.id === workoutId
-          ? {
-              ...template,
-              groups: [
-                ...template.groups,
-                { id: variantId, activeVariantId: variantId, variants: [variant], restSeconds: current.restSeconds },
-              ],
-            }
-          : template,
-      ),
-      variantPrefs: { ...current.variantPrefs, [variantId]: variantId },
-      baselineResults: { ...current.baselineResults, [variantId]: 'missing' },
-    }))
-    setPlannerExpandedId(variantId)
-    void haptics.selection()
   }
 
   // Cancel the "choose which data to keep" prompt: undo the sign-in attempt entirely by signing out,
@@ -2403,7 +2430,7 @@ function App() {
     setRecoveryDialog(null)
     setProgramDialog(null)
     setWorkoutNameDialog(null)
-    setProgressPicker(null)
+    setProgressRangeOpen(false)
     if (syncConflictRef.current) void cancelSyncConflict()
   }
 
@@ -2888,7 +2915,7 @@ function App() {
                 const doneCount = countDone(session)
                 // Count displayed slots (linked pairs collapse, hidden drop) — same base as countDone,
                 // so a finished session actually reads as finished.
-                const total = displayedGroups(workout.groups).length
+                const total = sessionSlots(session).length
                 const status = sessionHistoryStatus(session)
                 return (
                   <article
@@ -3081,11 +3108,12 @@ function App() {
                   : undefined
                 return {
                   id: group.id,
+                  checkName: checkNames,
                   variant: { ...soleVariant(group), weight: nextWeightFor(data, workout.id, soleVariant(group)) },
                   onWeightValidity: (valid: boolean) => weightValidity(group.id, valid),
                   restSeconds: group.restSeconds,
                   hidden: Boolean(group.hidden),
-                  linkedPartnerName: partner ? soleVariant(partner).name : undefined,
+                  linkedPartnerName: partner ? soleVariant(partner).name || 'New exercise' : undefined,
                   isExpanded: plannerExpandedId === group.id,
                   canRemove:
                     workout.groups.length > 1 &&
@@ -3098,6 +3126,7 @@ function App() {
                     updateTemplateVariant(group.activeVariantId, patch.weight === undefined ? patch : { ...patch, plannedWeight: patch.weight })
                   },
                   onRest: (value: number) => editGroupRest(group.id, value),
+                  onReplace: () => requestReplaceExercise(workout.id, group),
                   onRemove: () => {
                     setPlannerExpandedId('')
                     removeGroup(workout.id, group.id)
@@ -3109,7 +3138,7 @@ function App() {
               })}
             />
           </ErrorBoundary>
-          <button className="ws-add" type="button" onClick={() => addProgramExercise(workout.id)}>
+          <button className="ws-add" type="button" onClick={() => addExercise(workout.id)}>
             <Icon name="plus" size={18} />
             Add exercise
           </button>
@@ -3485,12 +3514,19 @@ function App() {
   }, [committed.currentSessionByWorkout, restRunning])
 
   const requestEndWorkoutEarly = (session: WorkoutSession) => {
+    const empty = !hasLoggedResult(session)
     setConfirmDialog({
       title: 'End workout early?',
       message: 'Your workout and elapsed time will be saved.',
       confirmLabel: 'End workout',
       cancelLabel: 'Cancel',
       warning: true,
+      onDiscardEmpty: empty ? async () => {
+        if (!await removeSavedSession(session.id, true)) return false
+        stopRestTimer()
+        returnToHome()
+        return true
+      } : undefined,
       onConfirm: async () => {
         const finishedAt = Date.now()
         const update = (current: AppData) => ({
@@ -3525,11 +3561,11 @@ function App() {
     const readOnly = screen.name === 'session' && screen.readOnly === true
     // The workout (doing) screen shows collapsed slots (linked pairs merged); edit mode shows every
     // exercise as its own row.
-    const slots = displayedGroups(workout.groups)
+    const slots = readOnly ? historySlots(session) : displayedGroups(workout.groups)
     // Edit mode may collapse to none; normal mode always keeps one shown exercise open. If the stored
     // expanded id is no longer a visible slot (e.g. it was just hidden by a swap), fall back to the
     // first slot.
-    const storedExpanded = data.expandedBySession[session.id]
+    const storedExpanded = readOnly ? historyExercise?.groupId : data.expandedBySession[session.id]
     const expandedGroupId = editMode
       ? storedExpanded ?? ''
       : (slots.some(({ group }) => group.id === storedExpanded) ? storedExpanded : '') || slots[0]?.group.id || ''
@@ -3539,7 +3575,7 @@ function App() {
     const sessionStatus = sessionHistoryStatus(session)
 
     return (
-      <main className={`ws-screen${editMode ? ' editing' : ''}${readOnly ? ' readonly' : ''}`}>
+      <main ref={sessionScreen} className={`ws-screen${editMode ? ' editing' : ''}${readOnly ? ' readonly' : ''}`}>
         <header className="ws-header">
           {editMode ? (
             <button className="ws-back" type="button" aria-label="Discard changes" onClick={() => window.history.back()}>
@@ -3595,11 +3631,12 @@ function App() {
                     : undefined
                   return {
                     id: group.id,
+                    checkName: checkNames,
                     variant: { ...soleVariant(group), weight: session.groupEntries[group.id]?.entries[group.activeVariantId]?.weight ?? soleVariant(group).weight },
                     onWeightValidity: (valid: boolean) => weightValidity(group.id, valid),
                     restSeconds: group.restSeconds,
                     hidden: Boolean(group.hidden),
-                    linkedPartnerName: partner ? soleVariant(partner).name : undefined,
+                    linkedPartnerName: partner ? soleVariant(partner).name || 'New exercise' : undefined,
                     isExpanded: expandedGroupId === group.id,
                     canRemove:
                       workout.groups.length > 1 &&
@@ -3609,6 +3646,7 @@ function App() {
                     onToggle: () => toggleExpand(session.id, group.id),
                     onVariant: (patch: Partial<ExerciseVariant>) => editVariant(session.id, group.id, group.activeVariantId, patch),
                     onRest: (value: number) => editGroupRest(group.id, value),
+                    onReplace: () => requestReplaceExercise(workout.id, group, session),
                     onRemove: () => removeGroup(workout.id, group.id),
                     onToggleHidden: () => toggleHidden(workout.id, group.id),
                     onLink: () => setLinkDialog({ workoutId: workout.id, groupId: group.id }),
@@ -3626,10 +3664,7 @@ function App() {
             <button
               className="ws-add"
               type="button"
-              onClick={() => {
-                addExercise(workout.id, session.id)
-                void haptics.selection()
-              }}
+              onClick={() => addExercise(workout.id, session.id)}
             >
               <Icon name="plus" size={18} />
               Add exercise
@@ -3663,7 +3698,8 @@ function App() {
     readOnly: boolean,
   ) => {
     const sessionGroup = ensureSessionGroup(session, group, data)
-    const variant = getVariant(group, sessionGroup.activeVariantId)
+    const requested = readOnly && historyExercise?.groupId === group.id ? historyExercise.variantId : undefined
+    const variant = getVariant(group, requested ?? sessionGroup.activeVariantId)
     const entry = sessionGroup.entries[variant.id] ?? { weight: variant.weight }
     const displaySetup = getExerciseSetup(entry, variant)
     const displaySets = getExerciseSets(entry, variant)
@@ -3688,12 +3724,12 @@ function App() {
           className="ws-item-head"
           type="button"
           aria-expanded={isExpanded}
-          onClick={() => expandExercise(session.id, group.id)}
+          onClick={() => readOnly ? setHistoryExercise({ groupId: group.id }) : expandExercise(session.id, group.id)}
         >
           <span className="ws-dot" style={{ background: muscle }} aria-hidden="true" />
           <span className="ws-num">{numLabel}</span>
           <span className="ws-name">{variant.name}</span>
-          {isExpanded ? (
+          {isExpanded && !(readOnly && entry.result) ? (
             <span className="ws-cat">
               {categoryLabel(variant.category)}
             </span>
@@ -3728,8 +3764,8 @@ function App() {
                   setPreviousDialog({ workoutId: workout.id, sessionId: session.id, groupId: group.id, variantId: variant.id })
                 }
               >
-                <Icon name={previous === 'success' ? 'arrow-up' : previous === 'failure' ? 'repeat' : 'clock'} size={18} />
-                <span>{resultGuidance(previousStreak)}</span>
+                <Icon name={previous === 'success' ? (entry.increaseResolved ? 'check' : 'arrow-up') : previous === 'failure' ? 'repeat' : 'clock'} size={18} />
+                <span>{resultGuidance(previousStreak, entry)}</span>
               </button>
 
               {showIncrease ? (
@@ -3934,8 +3970,11 @@ function App() {
     </section>
   )
 
-  const openSession = (workoutId: WorkoutId, sessionId: string, confirmResume = true) => {
+  const openSession = (workoutId: WorkoutId, sessionId: string, confirmResume = true,
+    focus?: { groupId: string; variantId: string }) => {
     if (!confirmResume) {
+      const saved = data.expandedBySession[sessionId]
+      setHistoryExercise(focus ?? (saved ? { groupId: saved } : null))
       setEditMode(false)
       navigate({ name: 'session', workoutId, sessionId, readOnly: true })
       return
@@ -3964,6 +4003,12 @@ function App() {
       return
     }
     if (commitLock.current) return
+    const workout = getWorkout(workoutId)
+    if (workout.needsExerciseName) {
+      navigate({ name: 'program', programId: activeProgram.id })
+      openProgramWorkoutEditor(workout)
+      return
+    }
     const sessionId = createId()
     const session = createSession(workoutId, data, sessionId)
     setData((current) => ({
@@ -4044,19 +4089,9 @@ function App() {
   }
 
   // Add a blank exercise to the routine and expand it inline so it can be filled in on the spot.
-  const addExercise = (workoutId: WorkoutId, sessionId: string) => {
+  const addExercise = (workoutId: WorkoutId, sessionId?: string) => {
     const variantId = createId()
-    const variant: ExerciseVariant = {
-      id: variantId,
-      name: 'New exercise',
-      category: 'CHEST',
-      setup: '',
-      sets: 3,
-      reps: 10,
-      weight: 0,
-      perHand: false,
-      lastResult: 'missing',
-    }
+    const variant = newExercise(variantId)
     setEditDirty(true)
     setData((current) => ({
       ...current,
@@ -4073,8 +4108,75 @@ function App() {
       ),
       variantPrefs: { ...current.variantPrefs, [variantId]: variantId },
       baselineResults: { ...current.baselineResults, [variantId]: 'missing' },
-      expandedBySession: { ...current.expandedBySession, [sessionId]: variantId },
+      sessions: sessionId ? current.sessions.map(session => session.id !== sessionId ? session : {
+        ...session,
+        groupEntries: {
+          ...session.groupEntries,
+          [variantId]: { activeVariantId: variantId, entries: { [variantId]: createSessionEntry(current, workoutId, variant) } },
+        },
+      }) : current.sessions,
+      expandedBySession: sessionId ? { ...current.expandedBySession, [sessionId]: variantId } : current.expandedBySession,
     }))
+    if (!sessionId) setPlannerExpandedId(variantId)
+    void haptics.selection()
+  }
+
+  const requestReplaceExercise = (workoutId: string, group: ExerciseGroup, session?: WorkoutSession) => {
+    const logged = session?.groupEntries[group.id]?.entries[group.activeVariantId]?.result
+    setConfirmDialog({
+      title: 'Replace exercise?',
+      message: logged
+        ? 'Replacing this exercise clears its result in this workout. Earlier workouts stay unchanged.'
+        : 'The new exercise starts its own history. To fix a spelling mistake, just edit the name.',
+      confirmLabel: 'Replace',
+      warning: true,
+      onConfirm: () => {
+        const id = createId()
+        const variant = newExercise(id)
+        weightValidity(group.id, true)
+        setEditDirty(true)
+        setData(current => ({
+          ...current,
+          templates: current.templates.map(t => t.id !== workoutId ? t : {
+            ...t, groups: t.groups.map(g => g.id !== group.id ? g : { ...g, activeVariantId: id, variants: [variant] }),
+          }),
+          variantPrefs: { ...current.variantPrefs, [group.id]: id },
+          baselineResults: { ...removeKey(current.baselineResults, group.activeVariantId), [id]: 'missing' },
+          sessions: session ? current.sessions.map(s => s.id !== session.id ? s : {
+            ...s, groupEntries: {
+              ...s.groupEntries,
+              [group.id]: { activeVariantId: id, entries: { [id]: createSessionEntry(current, workoutId, variant) } },
+            },
+          }) : current.sessions,
+        }))
+        setConfirmDialog(null)
+      },
+    })
+  }
+
+  const removeSavedSession = async (sessionId: string, emptyOnly = false) => {
+    const base = committedRef.current
+    const session = base.sessions.find(item => item.id === sessionId)
+    if (!session || (emptyOnly && hasLoggedResult(session))) return false
+    if (await storeRecoveryCopy('before-workout-delete', base) === 'error') {
+      setConfirmDialog(current => current
+        ? { ...current, message: 'Recovery copy could not be saved. Nothing was deleted.' }
+        : current)
+      return false
+    }
+    const current = committedRef.current
+    const latest = current.sessions.find(item => item.id === sessionId)
+    if (latest !== session || !await commitReplacement({
+      ...current,
+      sessions: current.sessions.filter(item => item.id !== sessionId),
+      expandedBySession: removeKey(current.expandedBySession, sessionId),
+      scrollBySession: removeKey(current.scrollBySession, sessionId),
+      currentSessionByWorkout: Object.fromEntries(
+        Object.entries(current.currentSessionByWorkout).filter(([, value]) => value !== sessionId),
+      ),
+    })) return false
+    setConfirmDialog(null)
+    return true
   }
 
   const deleteSession = (sessionId: string) => {
@@ -4083,25 +4185,7 @@ function App() {
       message: 'This removes it from history. A recovery copy is saved first.',
       confirmLabel: 'Delete',
       danger: true,
-      onConfirm: async () => {
-        if (await storeRecoveryCopy('before-workout-delete') === 'error') {
-          setConfirmDialog((current) => current
-            ? { ...current, message: 'Recovery copy could not be saved. Nothing was deleted.' }
-            : current)
-          return false
-        }
-        const update = (current: AppData) => ({
-          ...current,
-          sessions: current.sessions.filter((session) => session.id !== sessionId),
-          expandedBySession: removeKey(current.expandedBySession, sessionId),
-          scrollBySession: removeKey(current.scrollBySession, sessionId),
-          currentSessionByWorkout: Object.fromEntries(
-            Object.entries(current.currentSessionByWorkout).filter(([, value]) => value !== sessionId),
-          ) as Partial<Record<WorkoutId, string>>,
-        })
-        if (!await commitReplacement(update(committedRef.current))) return false
-        setConfirmDialog(null)
-      },
+      onConfirm: () => removeSavedSession(sessionId),
     })
   }
 
@@ -4261,8 +4345,16 @@ function App() {
   // Swap which member of a linked pair is visible (used on the workout screen). Move the expanded
   // state to the newly-visible partner so the slot the user was on stays open.
   const swapLinked = (sessionId: string, workoutId: WorkoutId, currentId: string, partnerId: string) => {
-    setData((current) => transitionSession({
+    const session = data.sessions.find(s => s.id === sessionId)
+    if (!session) return
+    const currentGroup = session.groupEntries[currentId]
+    const logged = currentGroup?.entries[currentGroup.activeVariantId]?.result
+    const swap = () => setData((current) => transitionSession({
       ...current,
+      sessions: logged ? current.sessions.map(s => s.id !== sessionId ? s :
+        updateSessionEntry(s, currentId, currentGroup.activeVariantId, {
+          ...getEntry(s, currentId, currentGroup.activeVariantId), result: undefined,
+        })) : current.sessions,
       templates: current.templates.map((template) =>
         template.id === workoutId
           ? {
@@ -4281,6 +4373,18 @@ function App() {
       ),
       expandedBySession: { ...current.expandedBySession, [sessionId]: partnerId },
     }, sessionId))
+    if (logged) {
+      setConfirmDialog({
+        title: 'Swap logged exercise?',
+        message: 'Swapping will clear this result from this workout. Earlier workouts stay unchanged.',
+        cancelLabel: 'Keep result',
+        confirmLabel: 'Clear and swap',
+        warning: true,
+        onConfirm: () => { swap(); setConfirmDialog(null) },
+      })
+      return
+    }
+    swap()
     void haptics.selection()
   }
 
@@ -4325,6 +4429,7 @@ function App() {
     updateExerciseEntry(sessionId, groupId, variantId, (entry) => ({
       ...entry,
       weight: roundWeight(entry.weight + (entry.increaseDelta ?? 0)),
+      increaseBase: entry.weight,
       increaseDelta: undefined,
       increaseResolved: true,
     }))
@@ -4336,6 +4441,7 @@ function App() {
   const cancelIncrease = (sessionId: string, groupId: string, variantId: string) => {
     updateExerciseEntry(sessionId, groupId, variantId, (entry) => ({
       ...entry,
+      increaseBase: entry.weight,
       increaseDelta: undefined,
       increaseResolved: true,
     }))
@@ -4501,6 +4607,7 @@ function App() {
         return updateSessionEntry(candidate, previousDialog.groupId, previousDialog.variantId, {
           ...existing,
           increaseResolved: false,
+          increaseBase: undefined,
           increaseDelta: undefined,
         })
       }
@@ -4729,6 +4836,19 @@ function App() {
     window.scrollTo({ top: 0 })
   }
 
+  const confirmAction = async (action: () => boolean | void | Promise<boolean | void>) => {
+    if (confirmBusyRef.current) return
+    confirmBusyRef.current = true
+    setConfirmBusy(true)
+    try {
+      const confirmed = await action()
+      void (confirmed === false ? haptics.reject() : haptics.confirm())
+    } finally {
+      confirmBusyRef.current = false
+      setConfirmBusy(false)
+    }
+  }
+
   const renderScreen = () => {
     if (screen.name === 'global-history') {
       return renderHistory(sortedSessions, () => goBack({ name: 'main' }))
@@ -4737,9 +4857,9 @@ function App() {
     if (screen.name === 'progress-analysis') {
       return (
         <Page
-          title="Progress"
-          backLabel="Back to Home"
-          onBack={() => goBack({ name: 'main' })}
+          title={screen.exercise ? <span className="progress-title">{screen.exercise.name}</span> : 'Progress'}
+          backLabel={screen.exercise ? 'Back to Progress' : 'Back to Home'}
+          onBack={() => goBack(screen.exercise ? { name: 'progress-analysis' } : { name: 'main' })}
         >
           <ErrorBoundary fallback={<button type="button" onClick={() => window.history.back()}>Analysis unavailable. Go back</button>}>
             <ProgressAnalysisScreen
@@ -4748,11 +4868,13 @@ function App() {
               completedSessionIds={new Set(data.sessions.filter(isSessionFinished).map((session) => session.id))}
               programs={data.programs}
               activeProgramId={data.activeProgramId}
-              picker={progressPicker}
-              onPickerChange={setProgressPicker}
-              onOpenWorkout={(sessionId) => {
+              rangeOpen={progressRangeOpen}
+              onRangeChange={setProgressRangeOpen}
+              exerciseId={screen.exercise?.id}
+              onOpenExercise={(id, name) => navigate({ name: 'progress-analysis', exercise: { id, name } })}
+              onOpenWorkout={({ sessionId, groupId, variantId }) => {
                 const session = data.sessions.find((item) => item.id === sessionId)
-                if (session) openSession(session.workoutId, session.id, false)
+                if (session) openSession(session.workoutId, session.id, false, { groupId, variantId })
               }}
               onBackToWorkout={() => goBack({ name: 'main' })}
             />
@@ -5398,7 +5520,7 @@ function App() {
         (() => {
           const session = data.sessions.find((candidate) => candidate.id === workoutSummaryDialog.sessionId)
           if (!session) return null
-          const total = displayedGroups(getSessionWorkout(session).groups).length
+          const total = sessionSlots(session).length
           const doneCount = countDone(session)
           const duration = recordedWorkoutDuration(session)
           const complete = workoutSummaryDialog.kind === 'complete'
@@ -5509,22 +5631,17 @@ function App() {
               }
               type="button"
               disabled={confirmBusy}
-              onClick={async () => {
-                if (confirmBusyRef.current) return
-                confirmBusyRef.current = true
-                setConfirmBusy(true)
-                try {
-                  const confirmed = await confirmDialog.onConfirm()
-                  void (confirmed === false ? haptics.reject() : haptics.confirm())
-                } finally {
-                  confirmBusyRef.current = false
-                  setConfirmBusy(false)
-                }
-              }}
+              onClick={() => void confirmAction(confirmDialog.onConfirm)}
             >
               {confirmBusy ? 'Saving…' : confirmDialog.confirmLabel}
             </button>
           </div>
+          {confirmDialog.onDiscardEmpty && (
+            <button type="button" className="choice-cancel" disabled={confirmBusy}
+              onClick={() => confirmDialog.onDiscardEmpty && void confirmAction(confirmDialog.onDiscardEmpty)}>
+              Discard empty workout
+            </button>
+          )}
         </Dialog>
       )}
     </>
@@ -5537,7 +5654,7 @@ function Page({
   onBack,
   children,
 }: {
-  title: string
+  title: ReactNode
   backLabel?: string
   onBack: () => void
   children: ReactNode
@@ -5813,7 +5930,6 @@ type ProgramDialog =
   | { mode: 'rename'; programId: string; name: string; error: string }
 
 type WorkoutNameDialog = { programId: string; workoutId: string; name: string; error: string }
-type ProgressPicker = 'program' | 'exercise'
 
 let templatesRef: WorkoutTemplate[] = defaultWorkouts
 let currentSessionIdsRef = new Set<string>()
@@ -5941,7 +6057,7 @@ function historyFor(data: AppData, workoutId: string) {
 function getLatestWeight(data: AppData, workoutId: WorkoutId, variantId: string) {
   for (const session of historyFor(data, workoutId)) {
     for (const group of Object.values(session.groupEntries)) {
-      if (group.entries[variantId]) return group.entries[variantId].weight
+      if (group.entries[variantId]?.result) return group.entries[variantId].weight
     }
   }
   return null
@@ -5990,10 +6106,29 @@ function findPreviousTarget(
   return previous ? { sessionId: previous.id } : { sessionId: null }
 }
 
-// Counts over the displayed slots (a linked pair counts once — the visible member), so progress
-// matches what's actually on the workout screen.
+// Older workouts could hide an already recorded result by swapping or hiding its row.
+// Reconstruct those rows for viewing without changing the saved plan or snapshot.
+function historySlots(session: WorkoutSession): ReturnType<typeof displayedGroups> {
+  const groups = getSessionWorkout(session).groups
+  const logged = (group: ExerciseGroup) => session.groupEntries[group.id]?.entries[group.activeVariantId]?.result
+  if (!groups.some(group => group.hidden && logged(group))) return displayedGroups(groups)
+  return groups.flatMap(group => {
+    if (logged(group)) return [{ group }]
+    if (group.hidden || (group.linkId && groups.some(g => g.linkId === group.linkId && logged(g)))) return []
+    return [{ group }]
+  })
+}
+
+function hasLoggedResult(session: WorkoutSession) {
+  return Object.values(session.groupEntries).some(group => Object.values(group.entries).some(entry => entry.result))
+}
+
+function sessionSlots(session: WorkoutSession) {
+  return currentSessionIdsRef.has(session.id) ? displayedGroups(getSessionWorkout(session).groups) : historySlots(session)
+}
+
 function countDone(session: WorkoutSession) {
-  return displayedGroups(getSessionWorkout(session).groups).filter(({ group }) => {
+  return sessionSlots(session).filter(({ group }) => {
     const groupEntry = session.groupEntries[group.id]
     return Boolean(groupEntry?.entries[group.activeVariantId]?.result)
   }).length
@@ -6001,7 +6136,7 @@ function countDone(session: WorkoutSession) {
 
 // A session is completed when every displayed exercise has a logged result (done or failed).
 function isSessionFinished(session: WorkoutSession) {
-  const total = displayedGroups(getSessionWorkout(session).groups).length
+  const total = sessionSlots(session).length
   return total > 0 && countDone(session) === total
 }
 

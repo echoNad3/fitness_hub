@@ -1,4 +1,4 @@
-import { Capacitor, registerPlugin } from '@capacitor/core'
+import { Capacitor, registerPlugin, SystemBars, SystemBarType, SystemBarsStyle } from '@capacitor/core'
 
 type LaunchScreenPlugin = {
   hide: () => Promise<void>
@@ -15,6 +15,11 @@ const legacySplashScreen = registerPlugin<LegacySplashScreenPlugin>('SplashScree
 // bundle from trapping someone behind the splash on an older APK that only has Capacitor's plugin.
 export async function hideLaunchScreen(): Promise<void> {
   if (!Capacitor.isNativePlatform()) return
+
+  // The app background stays dark even when Android uses a light system theme.
+  if (Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('SystemBars')) {
+    void SystemBars.setStyle({ bar: SystemBarType.StatusBar, style: SystemBarsStyle.Dark }).catch(() => undefined)
+  }
 
   try {
     await launchScreen.hide()
