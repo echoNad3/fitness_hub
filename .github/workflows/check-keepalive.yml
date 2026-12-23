@@ -21,13 +21,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Check last successful database read
+      - name: Check ongoing and recently ended gaps between database reads
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          last="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/keepalive.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].updated_at // empty')"
+          # A scheduler delay can postpone this check until just after the next success.
+          reads="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/keepalive.yml/runs?branch=main&status=success&per_page=2" --jq '[.workflow_runs[].updated_at] | sort | reverse | .[]')"
+          mapfile -t times <<< "$reads"
+          last="${times[0]}"
+          previous="${times[1]:-}"
           if [[ -z "$last" ]] || (( $(date +%s) - $(date -d "$last" +%s) > 43200 )); then
             echo "::error::No successful Supabase keepalive in 12 hours. Last success $last"
+            exit 1
+          fi
+          if [[ -n "$previous" ]] && (( $(date -d "$last" +%s) - $(date -d "$previous" +%s) > 43200 )); then
+            echo "::error::Supabase keepalive gap exceeded 12 hours between $previous and $last."
             exit 1
           fi
           echo "Last successful Supabase read $last"
