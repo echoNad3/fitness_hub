@@ -4,7 +4,8 @@
   "version": "1.0.0",
   "type": "module",
   "overrides": {
-    "glob": "^14.0.6"
+    "glob": "^14.0.6",
+    "plist": "5.0.1"
   },
   "scripts": {
     "dev": "vite",

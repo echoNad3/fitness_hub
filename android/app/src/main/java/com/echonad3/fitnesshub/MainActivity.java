@@ -40,6 +40,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(BackupFilesPlugin.class);
         registerPlugin(LaunchScreenPlugin.class);
         super.onCreate(savedInstanceState);
+        LegacyWorkerClient.install(getBridge());
 
         main.postDelayed(startupTimeout, 15000);
         launchSplash.setKeepOnScreenCondition(() -> keepLaunchSplash);

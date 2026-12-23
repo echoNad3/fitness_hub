@@ -9,10 +9,10 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 
 @RunWith(AndroidJUnit4.class)
-public class ExampleInstrumentedTest {
+public class ApplicationIdTest {
 
     @Test
-    public void useAppContext() {
+    public void installedPackageMatchesTheUpdateTarget() {
         Context appContext = InstrumentationRegistry.getInstrumentation().getTargetContext();
         assertEquals("com.echonad3.fitnesshub", appContext.getPackageName());
     }
