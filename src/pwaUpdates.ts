@@ -5,6 +5,7 @@ const MIN_UPDATE_CHECK_GAP_MS = 30 * 1000
 const MANUAL_UPDATE_TIMEOUT_MS = 15 * 1000
 
 let registration: ServiceWorkerRegistration | undefined
+let backgroundCheck: Promise<ServiceWorkerRegistration | undefined> | undefined
 let lastUpdateCheck = 0
 // Keep the worker that supplied this page, even after a background update takes control.
 let pageController = navigator.serviceWorker?.controller
@@ -25,8 +26,12 @@ export async function prepareAppUpdate(): Promise<boolean> {
         const current = registration ?? await navigator.serviceWorker.getRegistration()
         if (!current || abort.signal.aborted) return false
 
+        // Chromium can merge simultaneous update() calls. A pull must not inherit
+        // a "no change" result from a request that started before the deployment.
+        if (backgroundCheck) await backgroundCheck
+        if (abort.signal.aborted) return false
         lastUpdateCheck = Date.now()
-        await current.update()
+        if (!current.installing && !current.waiting) await current.update()
         if (abort.signal.aborted) return false
 
         const worker = current.installing ?? current.waiting ?? current.active
@@ -73,7 +78,11 @@ export function checkForAppUpdate(force = false) {
   }
 
   lastUpdateCheck = now
-  void registration.update().catch(() => undefined)
+  const check = registration.update().catch(() => undefined)
+  backgroundCheck = check
+  void check.finally(() => {
+    if (backgroundCheck === check) backgroundCheck = undefined
+  })
 }
 
 export function registerAppUpdates() {

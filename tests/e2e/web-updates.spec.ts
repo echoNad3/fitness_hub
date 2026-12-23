@@ -208,6 +208,28 @@ test.describe('installed web updates', () => {
     await expect(samePage(page)).toHaveAttribute('data-same-page', 'yes')
   })
 
+  test('a pull during an older background check still finds the latest site', async ({ page }) => {
+    // Chromium can coalesce overlapping update() calls. Hold the old "no change"
+    // reply and use the real worker for the next distinct check.
+    await page.evaluate(async () => {
+      const current = (await navigator.serviceWorker.getRegistration())!
+      const update = current.update.bind(current)
+      const pending = new Promise<ServiceWorkerRegistration>(resolve => {
+        window.addEventListener('finish-old-check', () => {
+          current.update = update
+          resolve(current)
+        }, { once: true })
+      })
+      current.update = () => pending
+      window.dispatchEvent(new Event('online'))
+    })
+    version = 2
+    await pull(page)
+    await expect(page.getByRole('status', { name: 'Refreshing', exact: true })).toBeVisible()
+    await page.evaluate(() => window.dispatchEvent(new Event('finish-old-check')))
+    await expect(webVersion(page)).toHaveAttribute('content', '2')
+  })
+
   test('a background update keeps the current screen until an explicit pull', async ({ page }) => {
     await markPage(page)
     await page.getByRole('button', { name: /Settings Backups and other/ }).click()
