@@ -2018,6 +2018,10 @@ function App() {
     return () => observer.disconnect()
   }, [screen, editMode])
 
+  const expandedGroup = screen.name === 'session'
+    ? (screen.readOnly ? historyExercise?.groupId : data.expandedBySession[screen.sessionId]) ?? null
+    : null
+
   // Smoothly bring the active exercise into view when it changes — e.g. after Done/Failed
   // auto-advances to the next pending exercise, or when expanding a different one. Skips the first
   // run per session so it doesn't fight the saved-scroll restore on entry.
@@ -2026,19 +2030,32 @@ function App() {
       expandedRef.current = null
       return
     }
-    const expanded = (screen.readOnly ? historyExercise?.groupId : data.expandedBySession[screen.sessionId]) ?? null
     const previous = expandedRef.current
     // Saving a tall editor remounts the shorter workout row, even when its id is unchanged.
-    const target = editMode ? `edit:${expanded}` : expanded
+    const target = editMode ? `edit:${expandedGroup}` : expandedGroup
     expandedRef.current = target
-    const leavingEditor = !editMode && previous?.startsWith('edit:')
-    if ((expanded || leavingEditor) && (screen.readOnly || previous !== null) && previous !== target) {
+    if (!editMode && previous?.startsWith('edit:')) {
+      // The editor can leave a row inside the viewport but behind a sticky bar.
+      // Measure the actual fallback row after layout, even if its old id was removed.
+      const frame = window.requestAnimationFrame(() => {
+        const root = sessionScreen.current
+        const row = root?.querySelector('.ws-item.open')?.getBoundingClientRect()
+        const header = root?.querySelector('.ws-header')?.getBoundingClientRect()
+        const dock = root?.querySelector('.ws-dock')?.getBoundingClientRect()
+        if (!row || !header || !dock) return
+        const top = header.bottom + 8
+        const bottom = dock.top - 8
+        const delta = row.top < top || row.height > bottom - top
+          ? row.top - top : Math.max(0, row.bottom - bottom)
+        if (delta) window.scrollBy({ top: delta, behavior: scrollBehavior() })
+      })
+      return () => window.cancelAnimationFrame(frame)
+    }
+    if (expandedGroup && (screen.readOnly || previous !== null) && previous !== target) {
       // Wait for the expand/collapse height animation to settle, then scroll only if the item isn't
       // already on screen (block:'nearest'). 'center' moved the view on every tap — even when the
       // item was visible — and fought the growing card, which read as jitter on a near-fitting list.
       const id = window.setTimeout(() => {
-        // Linking, hiding or collapsing the selected exercise can leave its saved id
-        // missing from the list. Follow the visible fallback chosen by renderSession.
         const row = sessionScreen.current?.querySelector<HTMLElement>('.ws-item.open')
         if (row?.querySelector<HTMLInputElement>('.ex-name')?.value === '') return
         row?.scrollIntoView({
@@ -2047,7 +2064,7 @@ function App() {
       }, previous === null || scrollBehavior() === 'instant' ? 0 : 210)
       return () => window.clearTimeout(id)
     }
-  }, [data.expandedBySession, screen, historyExercise, editMode])
+  }, [expandedGroup, screen, editMode])
 
   useEffect(() => {
     return () => {

@@ -54,8 +54,12 @@
   /* At large system text sizes keep "3 mo" together and leave room for
      "Estimated" on the narrowest two-column control. */
   padding-inline: var(--space-1);
-  font-size: min(var(--fs-label), 7vw);
+  font-size: min(var(--fs-label), 6vw);
   min-height: var(--tap);
+}
+
+.progress-period button {
+  white-space: nowrap;
 }
 
 .progress-picker-chevron {
