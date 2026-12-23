@@ -1,21 +1,24 @@
 :root {
   --radius: 16px;
   --radius-card: 14px;
-  --radius-control: 11px;
+  --radius-control: 10px;
 
   /* Type scale — the only font sizes used across the app. Root stays 16px. */
   --fs-display: 1.625rem; /* 26px — app title, screen titles */
-  --fs-title: 1.375rem; /* 22px — primary buttons, the weight value */
+  --fs-weight: 1.5rem; /* 24px — current weight */
+  --fs-title: 1.375rem; /* 22px — primary buttons, stats */
   --fs-heading: 1.1875rem; /* 19px — card / exercise names */
   --fs-body: 1.0625rem; /* 17px — default body, row labels, buttons */
   --fs-label: 0.9375rem; /* 15px — subtitles, secondary text */
+  --fs-support: 0.875rem; /* 14px — tile descriptions and exercise targets */
   --fs-meta: 0.8125rem; /* 13px — meta, captions */
-  --fs-caption: 0.6875rem; /* 11px — eyebrows, tiny tags, numerals */
+  --fs-tag: 0.75rem; /* 12px — exercise labels, tags and numerals */
+  --fs-caption: 0.6875rem; /* 11px — compact dates and captions */
 
   /* Weights — three steps only. */
-  --fw-medium: 600;
-  --fw-semibold: 700;
-  --fw-bold: 800;
+  --fw-medium: 500;
+  --fw-semibold: 600;
+  --fw-bold: 700;
 
   /* Spacing scale — used for padding and gaps. */
   --space-1: 4px;
@@ -27,6 +30,20 @@
 
   /* Minimum comfortable tap target. */
   --tap: 48px;
+
+  /* Match the same viewport pixels on either side of a sticky control. Sizing the
+     glow against the page height made its reach depend on the length of History. */
+  --page-backdrop:
+    linear-gradient(90deg, var(--bg), transparent 16% 72%, var(--bg)) center top / min(100%, 460px) 360px no-repeat fixed,
+    radial-gradient(ellipse 340px 400px at 78% -48px, var(--page-glow), transparent) center top / min(100%, 460px) 360px no-repeat fixed,
+    var(--bg);
+}
+
+body,
+#root::before,
+.ws-header,
+.progress-filters {
+  background: var(--page-backdrop);
 }
 
 /* Keep scrolling content out from behind Android's transparent system bars. */
@@ -37,7 +54,6 @@
   inset-inline: 0;
   z-index: 11;
   pointer-events: none;
-  background: var(--bg);
 }
 
 #root::before {
@@ -48,6 +64,7 @@
 #root::after {
   bottom: 0;
   height: env(safe-area-inset-bottom);
+  background: var(--bg);
 }
 
 button:focus:not(:focus-visible) {
@@ -99,7 +116,9 @@ h2 {
 }
 
 .storage-warning {
-  width: min(calc(100% - 28px), 432px);
+  display: grid;
+  gap: var(--space-2);
+  width: min(calc(100% - 2 * var(--space-4)), 428px);
   margin: calc(var(--space-3) + env(safe-area-inset-top)) auto var(--space-2);
   padding: var(--space-3) var(--space-4);
   color: var(--text);
@@ -155,9 +174,10 @@ h2 {
   grid-template-columns: minmax(0, 1fr);
   width: min(100%, 350px);
   max-height: 100%;
-  padding: 16px;
+  padding: var(--space-4);
   display: grid;
-  gap: 12px;
+  gap: var(--space-3);
+  scroll-padding-block: var(--space-2);
   overflow-y: auto;
   overscroll-behavior: contain;
   color: var(--text);
@@ -197,7 +217,7 @@ h2 {
 .dialog-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
+  gap: var(--space-2);
 }
 
 .dialog-actions button {
@@ -205,7 +225,7 @@ h2 {
   color: var(--text);
   background: var(--raised-72);
   border: 1px solid var(--line);
-  border-radius: var(--radius-card);
+  border-radius: var(--radius-control);
   font-size: var(--fs-label);
   font-weight: var(--fw-bold);
 }
@@ -213,7 +233,7 @@ h2 {
 /* Stacked option buttons inside dialogs (e.g. the last-result picker). */
 .choice-list {
   display: grid;
-  gap: 9px;
+  gap: var(--space-2);
 }
 
 .choice {
@@ -228,7 +248,7 @@ h2 {
   text-align: left;
   background: var(--surface-2);
   border: 1px solid var(--line);
-  border-radius: var(--radius-card);
+  border-radius: var(--radius-control);
   font-size: var(--fs-body);
   font-weight: var(--fw-semibold);
   cursor: pointer;
@@ -314,7 +334,7 @@ label.choice:focus-within {
   color: var(--muted);
   background: transparent;
   border: 1px solid var(--line);
-  border-radius: var(--radius-card);
+  border-radius: var(--radius-control);
   font-size: var(--fs-body);
   font-weight: var(--fw-bold);
   text-align: center;
@@ -327,7 +347,7 @@ label.choice:focus-within {
   color: var(--text);
   background: var(--surface-2);
   border: 1px solid var(--line);
-  border-radius: var(--radius-card);
+  border-radius: var(--radius-control);
   font-size: var(--fs-heading);
   font-weight: var(--fw-bold);
 }
@@ -359,7 +379,7 @@ label.choice:focus-within {
 
 .update-progress {
   display: grid;
-  gap: 7px;
+  gap: var(--space-2);
   color: var(--muted);
   font-size: var(--fs-meta);
 }
@@ -426,7 +446,7 @@ label.choice:focus-within {
 
 .dialog-session-meta {
   display: grid;
-  gap: 3px;
+  gap: var(--space-1);
   color: var(--muted);
   font-size: var(--fs-meta);
   line-height: 1.35;

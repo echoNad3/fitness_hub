@@ -19,7 +19,7 @@ export default defineConfig({
     { name: 'large-phone', use: { viewport: { width: 412, height: 915 } } },
     {
       name: 'pixel-9-pro-xl',
-      testMatch: /(?:responsive-smoke|workout-safety)\.spec\.ts$/,
+      testMatch: /(?:responsive-smoke|workout-safety|menus|motion|polish)\.spec\.ts$/,
       use: { viewport: { width: 448, height: 997 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true },
     },
   ],

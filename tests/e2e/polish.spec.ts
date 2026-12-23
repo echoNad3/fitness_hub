@@ -1,0 +1,77 @@
+import { expect } from '@playwright/test'
+import sharp from 'sharp'
+import { test } from './phone'
+
+test('the time filter keeps the page glow before and during scroll', async ({ page }) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: /Progress Stats/ }).click()
+  const filters = page.locator('.progress-filters')
+  await expect(filters).toBeVisible()
+  // Force a long page even on a fresh install. Average a narrow strip to ignore dithering.
+  await page.addStyleTag({ content: '.page { min-height: 200vh }' })
+  for (const scroll of [0, 40]) {
+    await page.evaluate(y => window.scrollTo(0, y), scroll)
+    const top = await filters.evaluate(el => Math.round(el.getBoundingClientRect().top))
+    const width = page.viewportSize()!.width
+    const screenshot = await page.screenshot({ scale: 'css' })
+    const sample = async (offset: number) => {
+      const pixels = await sharp(screenshot)
+        .extract({ left: Math.floor(width * 0.52), width: Math.floor(width * 0.2), top: top + offset, height: 3 })
+        .removeAlpha().raw().toBuffer()
+      return pixels.reduce((sum, channel) => sum + channel, 0) / pixels.length
+    }
+    expect(Math.abs(await sample(-4) - await sample(1))).toBeLessThan(1)
+  }
+  await page.evaluate(() => window.scrollTo(0, 300))
+  const inset = await page.locator('#root').evaluate(el => parseFloat(getComputedStyle(el, '::before').height))
+  expect(await filters.evaluate(el => el.getBoundingClientRect().top)).toBeCloseTo(inset)
+  await filters.getByRole('button').first().click()
+  await expect(filters.getByRole('button').first()).toHaveAttribute('aria-pressed', 'true')
+})
+
+test('two consecutive training days have two distinct chart dates', async ({ page }) => {
+  await page.addInitScript(() => {
+    const id = 'incline-db-chest-press'
+    const sessions = [2, 1].map(day => {
+      const createdAt = new Date(2026, 9, 15 - day, 12).getTime()
+      const entry = { weight: 32, reps: 8, perHand: true, result: 'success' }
+      return {
+        id: 'day-' + day, workoutId: 'workout-a', createdAt, finishedAt: createdAt + 3_600_000,
+        groupEntries: { [id]: { activeVariantId: id, entries: { [id]: entry } } },
+      }
+    })
+    localStorage.setItem('fitness-hub-v1', JSON.stringify({ sessions }))
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: /Progress Stats/ }).click()
+  await page.addStyleTag({ content: 'html { font-size: 200% }' })
+  const periods = page.locator('.progress-period button')
+  await expect(periods).toHaveCount(4)
+  expect(await periods.evaluateAll(buttons => buttons.every(b => b.scrollWidth <= b.clientWidth && b.clientHeight <= 48))).toBe(true)
+  await page.getByRole('button', { name: /Incline Dumbbell Press/ }).click()
+  await expect(page.locator('.progress-point')).toHaveCount(2)
+  expect(await page.locator('.progress-measure button').evaluateAll(buttons =>
+    buttons.every(b => b.scrollWidth <= b.clientWidth))).toBe(true)
+  const dates = await page.locator('.progress-x-label').allTextContents()
+  expect(dates).toHaveLength(2)
+  expect(new Set(dates).size).toBe(2)
+})
+
+test('switching recovery views keeps focus inside and Escape returns to Settings', async ({ page }) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: /Settings Backups/ }).click()
+  const trigger = page.getByRole('button', { name: /Recovery copies/ })
+  await trigger.click()
+  await page.getByRole('button', { name: 'Create copy now' }).click()
+  await page.getByRole('button', { name: /Manual copy/ }).click()
+  const details = page.getByRole('dialog', { name: 'Recovery copy', exact: true })
+  await expect(details).toBeFocused()
+  await page.keyboard.press('Shift+Tab')
+  await expect(details.getByRole('button', { name: 'Delete copy' })).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(details.getByRole('button', { name: 'Export this copy' })).toBeFocused()
+  await details.getByRole('button', { name: 'Back' }).click()
+  await expect(page.getByRole('dialog', { name: 'Recovery copies' })).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(trigger).toBeFocused()
+})

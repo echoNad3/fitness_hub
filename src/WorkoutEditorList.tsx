@@ -4,6 +4,7 @@ import type { ComponentType, CSSProperties } from 'react'
 import {
   DndContext,
   KeyboardSensor,
+  type Modifier,
   PointerSensor,
   closestCenter,
   useSensor,
@@ -29,6 +30,7 @@ import type { ExerciseVariant } from './workoutTypes'
 import { CATEGORIES, categoryLabel, muscleColorStyle } from './workoutPresentation'
 
 const MAX_EXERCISE_COUNT = 999
+const verticalDrag: Modifier = ({ transform }) => ({ ...transform, x: 0 })
 
 type IconComponent = ComponentType<{ name: string; size?: number }>
 
@@ -349,9 +351,6 @@ function EditableExerciseItem(props: WorkoutEditorItem & { Icon: IconComponent }
     ...muscleColorStyle(variant.category),
     transform: CSS.Transform.toString(transform),
     transition,
-    opacity: isDragging ? 0.75 : 1,
-    zIndex: isDragging ? 5 : undefined,
-    boxShadow: isDragging ? 'var(--shadow)' : undefined,
   }
 
   const commitRest = () => {
@@ -386,8 +385,8 @@ function EditableExerciseItem(props: WorkoutEditorItem & { Icon: IconComponent }
             <strong>{variant.name.trim() || 'New exercise'}</strong>
             <small>
               {categoryLabel(variant.category)} · {variant.sets}×{variant.reps} · rest {formatTimerDuration(restSeconds)}
-              {linkedPartnerName && ` · ⇄ ${linkedPartnerName}`}
               {hidden && ' · hidden'}
+              {linkedPartnerName && <span className="ws-edit-partner">⇄ {linkedPartnerName}</span>}
             </small>
           </span>
           <Icon name={isExpanded ? 'up' : 'down'} size={18} />
@@ -491,6 +490,7 @@ export default function WorkoutEditorList({ items, Icon, onReorder }: WorkoutEdi
   return (
     <DndContext
       sensors={sensors}
+      modifiers={[verticalDrag]}
       collisionDetection={closestCenter}
       onDragStart={() => void haptics.dragStart()}
       onDragEnd={({ active, over }) => {

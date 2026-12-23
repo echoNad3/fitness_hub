@@ -15,7 +15,7 @@
 /* Edit-mode items and the add button ease in when the pencil is tapped. */
 .ws-item.editing,
 .ws-add {
-  animation: rise-in 200ms ease both;
+  animation: rise-in 200ms ease;
 }
 
 /* Collapsed/expanded head of an editable exercise: drag handle + tap-to-open row. */
@@ -45,6 +45,10 @@
 }
 
 .ws-item.editing.dragging {
+  position: relative;
+  z-index: 4;
+  opacity: 0.75;
+  box-shadow: var(--shadow);
   background: var(--surface-2);
 }
 
@@ -70,15 +74,21 @@
 .ws-edit-open-main {
   min-width: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
 }
 
-.ws-edit-open-main strong {
+.ws-edit-open-main strong,
+.ws-edit-partner {
+  display: block;
   overflow: hidden;
-  font-size: var(--fs-body);
-  font-weight: var(--fw-semibold);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ws-edit-open-main strong {
+  font-size: var(--fs-body);
+  font-weight: var(--fw-semibold);
 }
 
 .ws-item.editing.open .ws-edit-open-main strong {
@@ -195,14 +205,9 @@
   border-top: 1px solid var(--line);
 }
 
-/* A hidden exercise: dimmed in the edit list so it clearly reads as inactive (it won't appear on the
-   workout screen), while staying fully editable. */
-.ws-item.editing.is-hidden {
-  opacity: 0.5;
-}
-
-.ws-item.editing.is-hidden.open {
-  opacity: 1;
+/* Keep the hidden status and controls readable while muting the exercise name. */
+.ws-item.editing.is-hidden:not(.open) .ws-edit-open-main strong {
+  color: var(--muted);
 }
 
 /* Hide + Link controls, stacked below the fields and above the delete. */
@@ -238,7 +243,7 @@
   color: var(--accent-text);
 }
 
-.ex-control-btn:active {
+.ex-control-btn:enabled:active {
   transform: scale(0.98);
 }
 
@@ -373,8 +378,15 @@
 
 .ex-muscle.sel {
   color: var(--text);
-  background: color-mix(in srgb, var(--muscle-color) 22%, transparent);
-  border-color: color-mix(in srgb, var(--muscle-color) 47%, transparent);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+@supports (color: color-mix(in srgb, currentColor, transparent)) {
+  .ex-muscle.sel {
+    background: color-mix(in srgb, var(--muscle-color) 22%, transparent);
+    border-color: color-mix(in srgb, var(--muscle-color) 47%, transparent);
+  }
 }
 
 .ws-edit-open,
@@ -419,11 +431,4 @@
   .ws-add {
     transition: none;
   }
-}
-.ws-editor-loading {
-  min-height: 96px;
-  display: grid;
-  place-items: center;
-  color: var(--muted);
-  font-size: var(--fs-label);
 }

@@ -101,18 +101,18 @@ export default function ProgressAnalysisScreen({
         )}
 
         {selectedSeries ? (
-          <ProgressChart key={`${selectedSeries.exerciseId}:${period}:${metric}`} series={selectedSeries} metric={metric} onOpenWorkout={onOpenWorkout} />
+          <ProgressChart key={`${selectedSeries.exerciseId}:${period}`} series={selectedSeries} metric={metric} onOpenWorkout={onOpenWorkout} />
         ) : (
           <>
             <div className="progress-empty-chart" role="img" aria-label={emptyText}>
               <span /><span /><span /><span />
               <strong>{emptyText}</strong>
             </div>
-            <div className="progress-empty">
-              {selectedOption && !rangeLoadSeries && period !== 'all' && (
+            {selectedOption && !rangeLoadSeries && period !== 'all' && (
+              <div className="progress-empty">
                 <button className="progress-text-action" type="button" onClick={() => select({ period: 'all' })}>Show all history</button>
-              )}
-            </div>
+              </div>
+            )}
           </>
         )}
       </section>

@@ -1,19 +1,14 @@
-/* Workout (session) screen — Phase 1 redesign.
-   Muscle-group colors are applied inline per row (see muscleColor in App.tsx);
-   the rules below own layout, surfaces, and the semantic done/failed colors. */
+/* Workout session and read-only review share the same exercise list. */
 
 .ws-screen {
   width: min(100%, 460px);
   margin: 0 auto;
   min-height: 100svh;
-  padding: 0 14px;
+  padding: 0 var(--space-4);
   display: grid;
   align-content: start;
   grid-template-columns: minmax(0, 1fr);
   gap: 12px;
-  background:
-    radial-gradient(circle at 82% -8%, var(--page-glow), transparent 30%),
-    var(--bg);
 }
 
 .ws-screen.editing,
@@ -31,15 +26,13 @@
   position: sticky;
   top: 0;
   z-index: 5;
-  margin: 0 -14px 6px;
-  padding: calc(12px + env(safe-area-inset-top)) 14px 12px;
+  margin: 0 calc(-1 * var(--space-4)) 6px;
+  padding: calc(var(--space-3) + env(safe-area-inset-top)) var(--space-4) var(--space-3);
   display: grid;
   grid-template-columns: var(--tap) minmax(0, 1fr) var(--tap);
   align-items: center;
   gap: 8px;
-  background: var(--workout-header);
   border-bottom: 1px solid var(--line);
-  backdrop-filter: blur(12px);
 }
 
 .ws-back {
@@ -49,7 +42,7 @@
   place-items: center;
   color: var(--text);
   background: var(--surface-2);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-soft);
   border-radius: var(--radius-control);
 }
 
@@ -61,7 +54,7 @@
 .ws-head-title strong {
   display: block;
   overflow: hidden;
-  font-size: var(--fs-body);
+  font-size: var(--fs-heading);
   font-weight: var(--fw-bold);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -71,7 +64,7 @@
   display: block;
   margin-top: 1px;
   color: var(--muted);
-  font-size: var(--fs-caption);
+  font-size: var(--fs-meta);
   font-weight: var(--fw-semibold);
 }
 
@@ -150,7 +143,7 @@
    collapse reads as real height growth (grid-template-rows 0fr -> 1fr) rather than a swap. */
 .ws-item {
   background: var(--surface);
-  border: 1px solid color-mix(in srgb, var(--muscle-color) 22%, transparent);
+  border: 1px solid var(--line);
   border-radius: var(--radius-card);
   transition:
     background-color 180ms ease,
@@ -161,9 +154,19 @@
 
 .ws-item.open {
   background: var(--surface-2);
-  border-color: color-mix(in srgb, var(--muscle-color) 47%, transparent);
+  border-color: var(--line-strong);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
+}
+
+/* Older WebViews still need the same border width and visible expanded state. */
+@supports (color: color-mix(in srgb, currentColor, transparent)) {
+  .ws-item {
+    border-color: color-mix(in srgb, var(--muscle-color) 22%, transparent);
+  }
+  .ws-item.open {
+    border-color: color-mix(in srgb, var(--muscle-color) 47%, transparent);
+  }
 }
 
 /* De-emphasize the name without fading the result badge or exercise number. */
@@ -174,11 +177,11 @@
 .ws-item-head {
   width: 100%;
   min-height: 66px;
-  padding: 16px;
+  padding: var(--space-4);
   display: grid;
   grid-template-columns: auto auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   color: var(--text);
   text-align: left;
   background: transparent;
@@ -203,8 +206,8 @@
 
 .ws-item-body-content {
   display: grid;
-  gap: 13px;
-  padding: 0 16px 16px;
+  gap: var(--space-3);
+  padding: 0 var(--space-4) var(--space-4);
 }
 
 .ws-dot {
@@ -215,8 +218,8 @@
 }
 
 .ws-num {
-  color: var(--quiet);
-  font-size: var(--fs-caption);
+  color: var(--muted);
+  font-size: var(--fs-tag);
   font-weight: var(--fw-bold);
   font-variant-numeric: tabular-nums;
 }
@@ -229,6 +232,7 @@
   line-height: 1.18;
   text-overflow: ellipsis;
   white-space: nowrap;
+  letter-spacing: -0.012em;
 }
 
 /* Emphasis on the active exercise's name — weight only, so the layout doesn't shift on expand. */
@@ -237,9 +241,10 @@
 }
 
 .ws-meta {
-  color: var(--quiet);
-  font-size: var(--fs-meta);
+  color: var(--muted);
+  font-size: var(--fs-support);
   font-variant-numeric: tabular-nums;
+  font-weight: var(--fw-medium);
 }
 
 .ws-chip {
@@ -248,7 +253,7 @@
   display: inline-grid;
   place-items: center;
   border-radius: 8px;
-  font-size: var(--fs-caption);
+  font-size: var(--fs-tag);
   font-weight: var(--fw-bold);
   line-height: 1;
   animation: pop-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -266,8 +271,8 @@
 
 .ws-cat {
   color: var(--muted);
-  font-size: var(--fs-caption);
-  font-weight: var(--fw-bold);
+  font-size: var(--fs-tag);
+  font-weight: var(--fw-semibold);
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
@@ -296,7 +301,7 @@
   color: var(--text);
   text-align: left;
   background: var(--raised-40);
-  border: 1px solid var(--line);
+  border: 1px solid transparent;
   border-radius: var(--radius-control);
   font-size: var(--fs-label);
   font-weight: var(--fw-semibold);
@@ -325,49 +330,59 @@
 
 .ws-facts {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+}
+
+.ws-facts.long-setup {
+  grid-template-columns: minmax(0, 1fr) minmax(30%, max-content);
 }
 
 .ws-fact {
   min-height: 50px;
-  padding: 9px 12px;
+  padding: var(--space-2) var(--space-3);
   display: grid;
+  align-content: start;
   gap: 3px;
   color: var(--text);
   text-align: left;
   background: var(--line-soft);
-  border: 1px solid var(--line);
+  border: 1px solid transparent;
   border-radius: var(--radius-control);
 }
 
 .ws-fact span {
   color: var(--muted);
-  font-size: var(--fs-caption);
-  font-weight: var(--fw-bold);
+  font-size: var(--fs-tag);
+  font-weight: var(--fw-semibold);
 }
 
 .ws-fact strong {
-  overflow: hidden;
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: var(--fs-body);
   font-weight: var(--fw-bold);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .ws-step {
   display: grid;
-  grid-template-columns: 56px 1fr 56px;
+  grid-template-columns: 56px minmax(0, 1fr) 56px;
   gap: 8px;
 }
 
+@media (max-width: 340px) {
+  .ws-step {
+    grid-template-columns: var(--tap) minmax(0, 1fr) var(--tap);
+  }
+}
+
 .ws-stepbtn {
-  height: 54px;
+  min-height: 56px;
   display: grid;
   place-items: center;
   color: var(--accent-text);
   background: var(--raised);
-  border: 1px solid var(--accent-line);
+  border: 1px solid transparent;
   border-radius: var(--radius-control);
 }
 
@@ -377,21 +392,24 @@
 }
 
 .ws-weight {
-  height: 54px;
+  min-height: 56px;
+  padding: var(--space-1) 2px;
   display: grid;
   place-content: center;
   justify-items: center;
   gap: 1px;
   color: var(--text);
   background: var(--timer-backdrop);
-  border: 1px solid var(--line);
+  border: 1px solid transparent;
   border-radius: var(--radius-control);
 }
 
 .ws-weight strong {
-  font-size: var(--fs-title);
+  font-size: var(--fs-weight);
   font-weight: var(--fw-bold);
   font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
 }
 
 /* The "Increase weight by?" prompt is two lines ("Increase" / "weight by?"). It's a question, not
@@ -402,11 +420,12 @@
   font-weight: var(--fw-semibold);
   line-height: 1.2;
   text-align: center;
+  letter-spacing: normal;
 }
 
 .ws-weight span {
   color: var(--muted);
-  font-size: var(--fs-caption);
+  font-size: var(--fs-tag);
 }
 
 .ws-result {
@@ -424,7 +443,7 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-control);
   font-size: var(--fs-body);
-  font-weight: var(--fw-bold);
+  font-weight: var(--fw-semibold);
 }
 
 .ws-screen.readonly .ws-step[hidden] {
@@ -462,7 +481,12 @@
 
 .ws-swap {
   width: 100%;
-  height: var(--tap);
+  min-width: 0;
+  min-height: var(--tap);
+  padding: var(--space-2) var(--space-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--text);
   background: var(--surface-3);
   border: 1px solid var(--line);
@@ -475,8 +499,8 @@
   position: sticky;
   bottom: 0;
   z-index: 6;
-  margin: 4px -14px 0;
-  padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
+  margin: var(--space-1) calc(-1 * var(--space-4)) 0;
+  padding: 10px var(--space-4) calc(10px + env(safe-area-inset-bottom));
   display: grid;
   grid-template-columns: 1fr auto auto;
   gap: 8px;
@@ -504,7 +528,7 @@
   color: var(--text);
   background: var(--raised);
   border: 1px solid var(--line);
-  border-radius: var(--radius-card);
+  border-radius: var(--radius-control);
   box-shadow: var(--soft-shadow);
   font-size: var(--fs-label);
   font-weight: var(--fw-semibold);
@@ -522,7 +546,7 @@
   color: var(--text);
   background: var(--raised);
   border: 1px solid var(--line);
-  border-radius: var(--radius-card);
+  border-radius: var(--radius-control);
   box-shadow: var(--soft-shadow);
   animation: pop-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
@@ -539,7 +563,7 @@
     min-width: 0;
   }
   .ws-dock.running {
-    grid-template-columns: minmax(max-content, 1.25fr) repeat(2, minmax(var(--tap), 1fr));
+    grid-template-columns: minmax(0, 1.25fr) repeat(2, minmax(var(--tap), 1fr));
   }
 }
 
@@ -589,7 +613,7 @@
   color: var(--text);
   background: var(--surface-3);
   border: 1px solid var(--line);
-  border-radius: var(--radius-card);
+  border-radius: var(--radius-control);
   font-size: var(--fs-label);
   font-weight: var(--fw-bold);
   font-variant-numeric: tabular-nums;
@@ -597,6 +621,8 @@
 
 .ws-dock-note {
   grid-column: 1 / -1;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 0 4px 2px;
   color: var(--danger);
   font-size: var(--fs-caption);
@@ -632,10 +658,10 @@
 }
 
 .ws-item:not(.open) .ws-item-head:active,
-.ws-guide:active,
-.ws-weight:active,
-.ws-resultbtn:active,
-.ws-swap:active,
+.ws-guide:enabled:active,
+.ws-weight:enabled:active,
+.ws-resultbtn:enabled:active,
+.ws-swap:enabled:active,
 .ws-end-workout:active,
 .ws-dock-start:active,
 .ws-dock-cancel:active {
@@ -643,8 +669,8 @@
 }
 
 /* Small/icon controls press slightly deeper — one standard with the editor steppers and pills. */
-.ws-stepbtn:active,
-.ws-back:active {
+.ws-stepbtn:enabled:active,
+.ws-back:enabled:active {
   transform: scale(0.95);
 }
 

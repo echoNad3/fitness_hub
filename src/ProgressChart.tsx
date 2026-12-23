@@ -59,14 +59,13 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
 }) {
   const points = series.points
   const [selectedId, setSelectedId] = useState<string>()
-  const [listOpen, setListOpen] = useState(false)
   const gesture = useRef<{ x: number; y: number; initialId?: string; axis?: 'x' | 'y' } | null>(null)
   const weightLabel = (point: ProgressPoint) => `${point.load} kg ${point.perHand ? 'per hand' : 'total'}`
   const measureLabel = (point: ProgressPoint) => metric === 'load'
     ? weightLabel(point)
     : `${formatProgressValue(point.value)} ${point.perHand ? 'per hand' : 'total'}`
   const pointLabel = (point: ProgressPoint) =>
-    `${formatPointDate(point.createdAt)} · ${measureLabel(point)} · ${point.reps} reps · ${point.result === 'success' ? 'Done' : 'Failed'}`
+    `${formatPointDate(point.createdAt)} · ${measureLabel(point)} · ${point.reps} ${point.reps === 1 ? 'rep' : 'reps'} · ${point.result === 'success' ? 'Done' : 'Failed'}`
   const values = points.map((point) => point.value)
   const dates = points.map((point) => point.createdAt)
   const minDate = Math.min(...dates)
@@ -83,14 +82,18 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
   const includeAxisYear = new Date(minDate).getFullYear() !== new Date(maxDate).getFullYear()
   const firstDateLabel = formatChartDate(minDate, includeAxisYear)
   const lastDateLabel = formatChartDate(maxDate, includeAxisYear)
-  const dateTicks =
-    dateRange === 0 || firstDateLabel === lastDateLabel
-      ? [{ value: minDate, anchor: 'middle' as const }]
-      : [
-          { value: minDate, anchor: 'start' as const },
-          { value: minDate + dateRange / 2, anchor: 'middle' as const },
-          { value: maxDate, anchor: 'end' as const },
-        ]
+  const middleDateLabel = formatChartDate(minDate + dateRange / 2, includeAxisYear)
+  const middle = (PLOT_LEFT + PLOT_RIGHT) / 2
+  const dateTicks: { label: string; x: number; anchor: 'start' | 'middle' | 'end' }[] = []
+  if (firstDateLabel === lastDateLabel) {
+    dateTicks.push({ label: firstDateLabel, x: middle, anchor: 'middle' })
+  } else {
+    dateTicks.push({ label: firstDateLabel, x: PLOT_LEFT, anchor: 'start' })
+    if (middleDateLabel !== firstDateLabel && middleDateLabel !== lastDateLabel) {
+      dateTicks.push({ label: middleDateLabel, x: middle, anchor: 'middle' })
+    }
+    dateTicks.push({ label: lastDateLabel, x: PLOT_RIGHT, anchor: 'end' })
+  }
   const chartLabel = metric === 'load' ? 'Logged weight' : 'Estimated one rep max'
   const latest = series.points[series.points.length - 1]
   const doneCount = points.filter((point) => point.result === 'success').length
@@ -118,7 +121,8 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
     if (!overlaps) markers.push(point)
   }
   markers.reverse()
-  const selected = markers.find(point => point.sessionId === selectedId) ?? latest
+  const selection = markers.find(point => point.sessionId === selectedId)
+  const selected = selection ?? latest
 
   const inspect = (event: PointerEvent<SVGSVGElement>, dragging: boolean) => {
     const rect = event.currentTarget.getBoundingClientRect()
@@ -170,7 +174,7 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
           }}
           viewBox={`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`}
           role="img"
-          aria-label={`${series.name} ${chartLabel.toLowerCase()} chart. ${points.length} attempts: ${doneCount} done, ${failedCount} failed.`}
+          aria-label={`${series.name} ${chartLabel.toLowerCase()} chart. ${points.length} ${points.length === 1 ? 'attempt' : 'attempts'}: ${doneCount} done, ${failedCount} failed.`}
         >
           <title>{chartLabel} over time</title>
           <text className="progress-chart-unit" x={PLOT_LEFT} y={PLOT_TOP}>kg</text>
@@ -180,18 +184,12 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
               <text className="progress-y-label" x={PLOT_LEFT - 7} y={y(tick)}>{formatAxisValue(tick)}</text>
             </g>
           ))}
-          {dateTicks.map((tick, index) => (
-            <text
-              className="progress-x-label"
-              key={`${tick.value}-${index}`}
-              x={dateRange === 0 || firstDateLabel === lastDateLabel ? (PLOT_LEFT + PLOT_RIGHT) / 2 : x(tick.value)}
-              y={CHART_HEIGHT - 5}
-              textAnchor={tick.anchor}
-            >
-              {formatChartDate(tick.value, includeAxisYear)}
+          {dateTicks.map(tick => (
+            <text className="progress-x-label" key={tick.label} x={tick.x} y={CHART_HEIGHT - 5} textAnchor={tick.anchor}>
+              {tick.label}
             </text>
           ))}
-          {selectedId && <line className="progress-selection" x1={x(selected.createdAt)} x2={x(selected.createdAt)}
+          {selection && <line className="progress-selection" x1={x(selected.createdAt)} x2={x(selected.createdAt)}
             y1={PLOT_TOP} y2={PLOT_BOTTOM} />}
           <g className={dense ? 'progress-series dense' : 'progress-series'}>
             {points.length > 1 && <path className="progress-series-path" d={path} />}
@@ -218,18 +216,32 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
         <span className="progress-picker-chevron progress-latest-chevron" aria-hidden="true" />
       </button>
 
-      {points.length > 1 && <details className="progress-attempts" onToggle={event => setListOpen(event.currentTarget.open)}>
-        <summary><span>{selected === latest ? 'View previous attempts' : 'View other attempts'}</span><span className="progress-picker-chevron" aria-hidden="true" /></summary>
-        {listOpen && <div className="progress-attempt-list">
-          {points.filter(point => point !== selected).reverse().map((point) => (
-            <button type="button" key={point.sessionId} onClick={() => onOpenWorkout(point)}>
-              <span><strong>{formatPointDate(point.createdAt)}</strong><small>{measureLabel(point)}</small></span>
-              <em className={point.result === 'success' ? 'result-done' : 'result-failed'}>{point.result === 'success' ? 'Done' : 'Failed'}</em>
-              <span className="progress-picker-chevron" aria-hidden="true" />
-            </button>
-          ))}
-        </div>}
-      </details>}
+      {points.length > 1 && <AttemptList key={metric} points={points} selected={selected}
+        measureLabel={measureLabel} onOpenWorkout={onOpenWorkout} />}
     </>
+  )
+}
+
+// Changing measure collapses the long list without resetting the chart selection.
+function AttemptList({ points, selected, measureLabel, onOpenWorkout }: {
+  points: readonly ProgressPoint[]
+  selected: ProgressPoint
+  measureLabel: (point: ProgressPoint) => string
+  onOpenWorkout: (point: ProgressPoint) => void
+}) {
+  const [open, setOpen] = useState(false)
+  return (
+    <details className="progress-attempts" onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary><span>{selected === points[points.length - 1] ? 'View previous attempts' : 'View other attempts'}</span><span className="progress-picker-chevron" aria-hidden="true" /></summary>
+      {open && <div className="progress-attempt-list">
+        {points.filter(point => point !== selected).reverse().map((point) => (
+          <button type="button" key={point.sessionId} onClick={() => onOpenWorkout(point)}>
+            <span><strong>{formatPointDate(point.createdAt)}</strong><small>{measureLabel(point)}</small></span>
+            <em className={point.result === 'success' ? 'result-done' : 'result-failed'}>{point.result === 'success' ? 'Done' : 'Failed'}</em>
+            <span className="progress-picker-chevron" aria-hidden="true" />
+          </button>
+        ))}
+      </div>}
+    </details>
   )
 }

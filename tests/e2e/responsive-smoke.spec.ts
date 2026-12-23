@@ -267,7 +267,7 @@ test('main menu refreshes Android update info when returning or pulling down', a
   await expect(page.locator('.home')).toHaveClass(/pulling/)
   await expect(page.locator('.home-refresh-glyph')).toBeVisible()
   await expect(page.locator('.home-refresh-glyph')).toHaveAttribute('style', 'transform: rotate(360deg);')
-  await expect(page.locator('.home-refresh')).toHaveCSS('border-radius', '11px')
+  await expect(page.locator('.home-refresh')).toHaveCSS('border-radius', '10px')
   await expect(page.locator('.home-refresh')).toHaveCSS('box-shadow', 'none')
   const pulledContentTop = await page.locator('.home-pull-content').evaluate((content) => content.getBoundingClientRect().top)
   const pulledContentOffset = await page.locator('.home-pull-content').evaluate((content) =>
@@ -322,9 +322,9 @@ test('home, dialogs, settings, and workout stay usable on phone layouts', async 
     }
   })
   expect(homeBrandMetrics.logoAfterHeading).toBe(true)
-  expect(homeBrandMetrics.logoHeight).toBe(38)
+  expect(homeBrandMetrics.logoHeight).toBe(35)
   expect(homeBrandMetrics.logoHeight).toBeLessThan(homeBrandMetrics.headingHeight)
-  expect(homeBrandMetrics.rightGap).toBe(2)
+  expect(homeBrandMetrics.rightGap).toBe(0)
   const androidTile = page.getByRole('button', { name: /Android (?:Build|Download)/ })
   await expect(androidTile).toBeVisible()
   await expect(page.locator('.home-tile-text > span')).toHaveText([

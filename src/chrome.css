@@ -4,14 +4,10 @@
   width: min(100%, 460px);
   margin: 0 auto;
   min-height: 100svh;
-  padding: calc(14px + env(safe-area-inset-top)) 14px calc(20px + env(safe-area-inset-bottom));
+  padding: calc(14px + env(safe-area-inset-top)) var(--space-4) calc(var(--space-5) + env(safe-area-inset-bottom));
   display: grid;
   align-content: start;
-  gap: 12px;
-  background:
-    linear-gradient(90deg, transparent 72%, var(--bg) 100%),
-    radial-gradient(circle at 82% -8%, var(--page-glow), transparent 30%),
-    var(--bg);
+  gap: var(--space-3);
 }
 
 .page-head {
@@ -25,12 +21,13 @@
 .page-head h1 {
   font-size: var(--fs-title);
   font-weight: var(--fw-bold);
+  letter-spacing: -0.025em;
 }
 
 .hist-list,
 .set-list {
   display: grid;
-  gap: 9px;
+  gap: var(--space-3);
 }
 
 .hist-load-more {
@@ -62,6 +59,7 @@
 .hist-open {
   width: 100%;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -74,6 +72,7 @@
 }
 
 .hist-main {
+  flex: 1 1 6rem;
   overflow-wrap: anywhere;
   grid-template-columns: minmax(0, 1fr);
   min-width: 0;
@@ -93,7 +92,7 @@
 
 .hist-chip {
   padding: 5px 10px;
-  border-radius: 9px;
+  border-radius: var(--radius-control);
   color: var(--muted);
   background: var(--glass-05);
   border: 1px solid var(--line);
@@ -105,8 +104,10 @@
 .hist-chip.done,
 .hist-chip.ended-early,
 .hist-chip.unfinished {
-  width: 92px;
-  height: var(--tap);
+  flex: none;
+  width: 5.75rem;
+  max-width: 100%;
+  min-height: var(--tap);
   padding: 5px 4px;
   align-content: center;
   display: grid;
@@ -137,41 +138,44 @@
   opacity: 0.82;
 }
 
-.hist-ago {
-  color: var(--quiet) !important;
-  font-size: var(--fs-caption) !important;
+.hist-main .hist-ago {
+  color: var(--quiet);
+  font-size: var(--fs-caption);
 }
 
 .hist-card.highlight {
   box-shadow: 0 0 0 2px var(--accent);
 }
 
-/* Headline stats: total workouts, completion rate, weekly average, average length. Two per row —
-   four across forces the uppercase captions past the viewport on narrow phones. */
+/* Keep the summary in two equal rows when larger text wraps. */
 .hist-stats {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 9px;
+  grid-auto-rows: 1fr;
+  gap: var(--space-3);
 }
 
 .hist-stat {
-  min-height: 66px;
-  padding: 10px 8px;
+  min-height: 70px;
+  /* At large text sizes, give five-digit counts room before wrapping. */
+  padding: 10px clamp(2px, calc(50% - 2.125rem), var(--space-2));
   display: grid;
-  gap: 3px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
   align-content: center;
   justify-items: center;
+  overflow-wrap: anywhere;
   text-align: center;
   background: var(--surface);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-soft);
   border-radius: var(--radius-card);
 }
 
 .hist-stat strong {
-  font-size: var(--fs-heading);
+  font-size: var(--fs-title);
   font-weight: var(--fw-bold);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  letter-spacing: -0.02em;
 }
 
 .hist-stat strong.good {
@@ -179,12 +183,9 @@
 }
 
 .hist-stat span {
-  color: var(--quiet);
-  font-size: var(--fs-caption);
-  font-weight: var(--fw-bold);
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  white-space: nowrap;
+  color: var(--muted);
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-medium);
 }
 
 /* Last-28-days tracker (today first / top-left, 4 rows × 7 columns) */
@@ -198,20 +199,19 @@
   border-radius: var(--radius-card);
 }
 
-.hist-tracker-row {
+.hist-tracker-row,
+.hist-tracker-weekdays {
   display: grid;
-  grid-template-columns: repeat(7, 1fr);
-  /* Keep the same six-pixel gutters inside the buttons so taps at the edges count. */
-  margin-inline: -3px;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  /* Borrow up to 6px of each side's padding for seven 48px targets. The 3px
+     transparent borders keep the same visible gutters and count toward taps. */
+  margin-inline: clamp(-9px, calc(50% - 3.5 * var(--tap)), -3px);
   row-gap: 6px;
 }
 
 .hist-tracker-weekdays {
-  display: grid;
-  grid-template-columns: repeat(7, 1fr);
-  gap: 6px;
   color: var(--quiet);
-  font-size: var(--fs-caption);
+  font-size: min(var(--fs-caption), 4.75vw);
   font-weight: var(--fw-semibold);
   letter-spacing: 0.02em;
   line-height: 1;
@@ -308,11 +308,11 @@
   grid-template-columns: 1fr auto;
   align-items: center;
   gap: 12px;
-  padding: 16px 16px;
+  padding: var(--space-4);
   color: var(--text);
   text-align: left;
   background: var(--surface);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-soft);
   border-radius: var(--radius-card);
 }
 
@@ -322,6 +322,7 @@
 
 .set-main {
   min-width: 0;
+  overflow-wrap: anywhere;
   display: grid;
   gap: 3px;
 }
@@ -397,7 +398,7 @@
   color: var(--text);
   background: var(--surface-3);
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: var(--radius-control);
   font-size: var(--fs-body);
   font-weight: var(--fw-bold);
   font-variant-numeric: tabular-nums;

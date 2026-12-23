@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type ReactNode } from 'react'
+import { useId, useLayoutEffect, useRef, type ReactNode } from 'react'
 
 type DialogProps = {
   title: string
@@ -10,7 +10,7 @@ export function Dialog({ title, children, focusContainer = false }: DialogProps)
   const dialogRef = useRef<HTMLElement>(null)
   const titleId = useId()
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = dialogRef.current
     const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const previousHtmlOverflow = document.documentElement.style.overflow
@@ -23,9 +23,12 @@ export function Dialog({ title, children, focusContainer = false }: DialogProps)
     const focusableSelector =
       'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
     const focusable = () => Array.from(dialog.querySelectorAll<HTMLElement>(focusableSelector))
-    const frame = window.requestAnimationFrame(() => (focusContainer ? dialog : focusable()[0])?.focus())
+    const frame = window.requestAnimationFrame(() => (focusContainer ? dialog : focusable()[0] ?? dialog).focus())
 
     const keepFocusInside = (event: KeyboardEvent) => {
+      // A confirmation can cover a picker. Only the top dialog owns Escape and Tab.
+      const dialogs = document.querySelectorAll('[role="dialog"]')
+      if (dialogs[dialogs.length - 1] !== dialog) return
       if (event.key === 'Escape') {
         event.preventDefault()
         window.history.back()
@@ -56,9 +59,18 @@ export function Dialog({ title, children, focusContainer = false }: DialogProps)
       document.removeEventListener('keydown', keepFocusInside)
       document.documentElement.style.overflow = previousHtmlOverflow
       document.body.style.overflow = previousBodyOverflow
-      previouslyFocused?.focus()
+      previouslyFocused?.focus({ preventScroll: true })
     }
   }, [focusContainer])
+
+  // Switching between the recovery list and a copy reuses this dialog, but
+  // removes the focused button. Start the new view at its heading.
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+    dialog.scrollTop = 0
+    if (document.activeElement === document.body) dialog.focus({ preventScroll: true })
+  }, [title])
 
   return (
     <div className="dialog-backdrop" role="presentation">

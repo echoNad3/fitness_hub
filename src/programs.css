@@ -11,7 +11,7 @@
 .program-list,
 .program-workouts {
   display: grid;
-  gap: var(--space-2);
+  gap: var(--space-3);
 }
 
 .program-card,
@@ -20,7 +20,7 @@
   min-height: 68px;
   padding: var(--space-3) var(--space-4);
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--space-3);
   color: var(--text);
@@ -31,6 +31,7 @@
 }
 
 .program-card.active {
+  grid-template-columns: minmax(0, 1fr) auto auto;
   border-color: var(--accent-line);
 }
 
@@ -126,17 +127,18 @@
 }
 
 .program-day-count {
-  grid-template-columns: repeat(auto-fit, minmax(var(--tap), 1fr));
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-1);
 }
 
 .program-day-count button {
-  min-width: 0;
+  /* Four days over three, with the same target size on both lines. */
+  flex: 0 0 calc((100% - 3 * var(--space-1)) / 4);
+  min-width: var(--tap);
   min-height: var(--tap);
   padding: 0;
-}
-
-.program-workout-row {
-  grid-template-columns: minmax(0, 1fr) auto;
 }
 
 .program-edit-label {
