@@ -48,6 +48,31 @@ test('long names keep Home usable before and during a workout', async ({ page })
   await checkHome()
 })
 
+test('History calendar numbers the last 28 local days and jumps to the latest workout on a date', async ({ page }) => {
+  await page.clock.setFixedTime(new Date(2027, 0, 2, 12))
+  await page.addInitScript(() => {
+    const sessions = [9, 18].map(hour => ({
+      id: 'dec-' + hour, workoutId: 'workout-a', createdAt: new Date(2026, 11, 31, hour).getTime(),
+      groupEntries: {},
+      ...(hour === 18 ? { endedEarly: true, finishedAt: new Date(2026, 11, 31, 19).getTime() } : {}),
+    }))
+    localStorage.setItem('fitness-hub-v1', JSON.stringify({ sessions }))
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: /History 2 workouts/ }).click()
+  const days = page.locator('.hist-day')
+  await expect(days).toHaveCount(28)
+  await expect(days).toHaveText(['2', '1', ...Array.from({ length: 26 }, (_, i) => String(31 - i))])
+  await expect(page.locator('.hist-range')).toHaveText('6 Dec – 2 Jan')
+  await expect(days.first()).toHaveAttribute('aria-current', 'date')
+  await expect(days.first()).toBeDisabled()
+  await expect(days.nth(2).locator('.hist-seg')).toHaveCount(2)
+  await days.nth(2).click()
+  await expect(page.locator('.hist-card.highlight')).toHaveId('hist-dec-18')
+  await page.locator('#hist-dec-18 .hist-open').click()
+  await expect(page.getByRole('button', { name: 'View workout' })).toBeVisible()
+})
+
 test('History status badges stay aligned beside long workout names', async ({ page }) => {
   await page.goto('/')
   await expect(page.locator('.home')).toBeVisible()
@@ -68,13 +93,16 @@ test('History status badges stay aligned beside long workout names', async ({ pa
   await page.reload()
   await page.getByRole('button', { name: /History 2 workouts/ }).click()
   await expect(page.locator('.hist-main strong')).toHaveText(['Push', longName])
+  // Simulate Android 12 WebView's default button alignment. A single status must fill the date.
+  await page.addStyleTag({ content: 'button:where(.hist-day) { align-items: flex-start }' })
+  await expect(page.locator('.hist-day .hist-seg:only-of-type').first()).toHaveCSS('height', '42px')
   const badges = await page.locator('.hist-chip').evaluateAll(chips =>
     chips.map(chip => chip.getBoundingClientRect().left),
   )
   expect(badges[0]).toBe(badges[1])
 
   await page.evaluate(() => { document.documentElement.style.fontSize = '200%' })
-  const clipped = await page.locator('.hist-tracker-weekdays span, .hist-chip').evaluateAll(items =>
+  const clipped = await page.locator('.hist-tracker-weekdays span, .hist-day-number, .hist-range, .hist-chip').evaluateAll(items =>
     items.filter(item => item.scrollWidth > item.clientWidth + 1).map(item => item.textContent),
   )
   expect(clipped).toEqual([])

@@ -2916,6 +2916,10 @@ function App() {
     const visibleCount = historyVisibleCount(sessions, olderHistoryPages, today)
     const visibleSessions = sessions.slice(0, visibleCount)
     const tracker = buildTrackerDays(visibleSessions, today)
+    const shortDate = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' })
+    const range = sessions.length
+      ? `${shortDate.format(tracker[tracker.length - 1].date)} – ${shortDate.format(today)}`
+      : undefined
     // Share date formatters across cards, but pick up time zone changes on the next visit.
     const thisYear = absoluteDateFormatter(false)
     const otherYears = absoluteDateFormatter(true)
@@ -2923,7 +2927,7 @@ function App() {
       ? thisYear(time) : otherYears(time)
 
     return (
-      <Page title={title} onBack={onBack}>
+      <Page title={title} onBack={onBack} headerDetail={range && <span className="hist-range">{range}</span>}>
         {sessions.length === 0 ? (
           <EmptyState text="No workouts yet." />
         ) : (
@@ -2935,7 +2939,7 @@ function App() {
                 ))}
               </div>
               <div className="hist-tracker-row">
-                {tracker.map((day) => {
+                {tracker.map((day, offset) => {
                   const latest = day.sessions[0]
                   const label = day.sessions.length
                     ? `${day.label} · ${day.sessions.map((s) => sessionStatusLabel(s.status).toLowerCase()).join(', ')}`
@@ -2946,6 +2950,7 @@ function App() {
                       type="button"
                       className={`hist-day ${day.sessions.length ? 'has' : 'empty'}`}
                       disabled={!latest}
+                      aria-current={offset === 0 ? 'date' : undefined}
                       aria-label={label}
                       title={label}
                       onClick={() => latest && scrollToSession(latest.sessionId)}
@@ -2953,6 +2958,7 @@ function App() {
                       {day.sessions.map((session, index) => (
                         <i className={`hist-seg ${session.status}`} key={index} />
                       ))}
+                      <span className="hist-day-number" aria-hidden="true">{day.date.getDate()}</span>
                     </button>
                   )
                 })}
@@ -5680,22 +5686,25 @@ function RestCountdown({ ref, endsAt, duration }: {
 
 function Page({
   title,
+  headerDetail,
   backLabel = 'Back',
   onBack,
   children,
 }: {
   title: ReactNode
+  headerDetail?: ReactNode
   backLabel?: string
   onBack: () => void
   children: ReactNode
 }) {
   return (
     <main className="page">
-      <header className="page-head">
+      <header className={headerDetail ? 'page-head with-detail' : 'page-head'}>
         <button className="ws-back" type="button" aria-label={backLabel} onClick={onBack}>
           <Icon name="back" />
         </button>
         <h1>{title}</h1>
+        {headerDetail}
       </header>
       {children}
     </main>
@@ -6201,13 +6210,11 @@ function isSessionClosed(session: WorkoutSession) {
 }
 
 type DaySession = { status: SessionHistoryStatus; sessionId: string; createdAt: number }
-type DayCell = { key: string; label: string; weekdayLabel: string; sessions: DaySession[] }
+type DayCell = { key: string; date: Date; label: string; weekdayLabel: string; sessions: DaySession[] }
 
 const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const
 
-// The last 28 days (4 rows × 7 columns), today first (top-left). Each day holds every session done
-// that day (latest first, matching the history list order) so the cell stacks their colours
-// top-down the same way. The session ids let a tap scroll to that day's entry.
+// Today first (top left). Same-day sessions run newest first, matching the list and tap target.
 function buildTrackerDays(sessions: WorkoutSession[], today: Date): DayCell[] {
   const byDay = new Map<string, DaySession[]>()
   for (const session of sessions) {
@@ -6229,7 +6236,7 @@ function buildTrackerDays(sessions: WorkoutSession[], today: Date): DayCell[] {
     const key = dayKey(date.getTime())
     const label = i === 0 ? 'Today' : dayLabel.format(date)
     const daySessions = (byDay.get(key) ?? []).sort((a, b) => b.createdAt - a.createdAt)
-    days.push({ key, label, weekdayLabel: WEEKDAY_LABELS[date.getDay()], sessions: daySessions })
+    days.push({ key, date, label, weekdayLabel: WEEKDAY_LABELS[date.getDay()], sessions: daySessions })
   }
   return days
 }
