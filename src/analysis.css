@@ -39,6 +39,8 @@
   /* The page already clears the status bar. Only offset the filter when pinned. */
   top: env(safe-area-inset-top);
   z-index: 2;
+  /* Reveal only this strip of the viewport-aligned glow as the bar moves into place. */
+  clip-path: inset(0);
   margin: calc(-1 * var(--space-2)) calc(-1 * var(--space-4));
   padding: var(--space-2) var(--space-4);
 }
@@ -164,8 +166,13 @@
   border-top: 1px solid var(--glass-09);
 }
 
-.progress-row:active {
-  color: var(--accent-text);
+/* Match the press feedback on Home and History without repainting the trend. */
+.progress-row:active,
+.progress-program:active,
+.progress-text-action:active,
+.progress-latest-attempt:active,
+.progress-attempt-list button:active {
+  transform: scale(0.98);
 }
 
 .progress-row:focus-visible {

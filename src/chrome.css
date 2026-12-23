@@ -467,6 +467,7 @@
 }
 
 .hist-open:active,
+.hist-load-more:active,
 .set-row:active {
   transform: scale(0.98);
 }

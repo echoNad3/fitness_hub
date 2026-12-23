@@ -1,4 +1,4 @@
-import { useRef, useState, type PointerEvent } from 'react'
+import { useMemo, useRef, useState, type PointerEvent } from 'react'
 import type { ProgressMetric, ProgressPoint, ProgressSeries } from './progressAnalysis'
 import { formatProgressValue } from './progressAnalysis'
 
@@ -43,29 +43,10 @@ function formatAxisValue(value: number) {
   return String(Math.round(value * 100) / 100)
 }
 
-function formatChartDate(timestamp: number, includeYear = false) {
-  return new Intl.DateTimeFormat(
-    undefined,
-    includeYear ? { month: 'short', year: '2-digit' } : { month: 'short', day: 'numeric' },
-  ).format(timestamp)
-}
-
 const formatPointDate = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' }).format
 
-export function ProgressChart({ series, metric, onOpenWorkout }: {
-  series: ProgressSeries
-  metric: ProgressMetric
-  onOpenWorkout: (point: ProgressPoint) => void
-}) {
-  const points = series.points
-  const [selectedId, setSelectedId] = useState<string>()
-  const gesture = useRef<{ x: number; y: number; initialId?: string; axis?: 'x' | 'y' } | null>(null)
-  const weightLabel = (point: ProgressPoint) => `${point.load} kg ${point.perHand ? 'per hand' : 'total'}`
-  const measureLabel = (point: ProgressPoint) => metric === 'load'
-    ? weightLabel(point)
-    : `${formatProgressValue(point.value)} ${point.perHand ? 'per hand' : 'total'}`
-  const pointLabel = (point: ProgressPoint) =>
-    `${formatPointDate(point.createdAt)} · ${measureLabel(point)} · ${point.reps} ${point.reps === 1 ? 'rep' : 'reps'} · ${point.result === 'success' ? 'Done' : 'Failed'}`
+// Selecting a point shouldn't recalculate the path, axis labels or visible markers.
+function buildPlot(points: ProgressPoint[]) {
   const values = points.map((point) => point.value)
   const dates = points.map((point) => point.createdAt)
   const minDate = Math.min(...dates)
@@ -80,9 +61,12 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
   const y = (value: number) =>
     PLOT_BOTTOM - ((value - domain.min) / valueRange) * (PLOT_BOTTOM - PLOT_TOP)
   const includeAxisYear = new Date(minDate).getFullYear() !== new Date(maxDate).getFullYear()
-  const firstDateLabel = formatChartDate(minDate, includeAxisYear)
-  const lastDateLabel = formatChartDate(maxDate, includeAxisYear)
-  const middleDateLabel = formatChartDate(minDate + dateRange / 2, includeAxisYear)
+  const formatChartDate = new Intl.DateTimeFormat(
+    undefined, includeAxisYear ? { month: 'short', year: '2-digit' } : { month: 'short', day: 'numeric' },
+  ).format
+  const firstDateLabel = formatChartDate(minDate)
+  const lastDateLabel = formatChartDate(maxDate)
+  const middleDateLabel = formatChartDate(minDate + dateRange / 2)
   const middle = (PLOT_LEFT + PLOT_RIGHT) / 2
   const dateTicks: { label: string; x: number; anchor: 'start' | 'middle' | 'end' }[] = []
   if (firstDateLabel === lastDateLabel) {
@@ -94,11 +78,9 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
     }
     dateTicks.push({ label: lastDateLabel, x: PLOT_RIGHT, anchor: 'end' })
   }
-  const chartLabel = metric === 'load' ? 'Logged weight' : 'Estimated one rep max'
-  const latest = series.points[series.points.length - 1]
   const doneCount = points.filter((point) => point.result === 'success').length
   const failedCount = points.length - doneCount
-  const path = series.points
+  const path = points
     .map((point, index) => `${index === 0 || point.perHand !== points[index - 1].perHand ? 'M' : 'L'} ${x(point.createdAt)} ${y(point.value)}`)
     .join(' ')
 
@@ -121,6 +103,27 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
     if (!overlaps) markers.push(point)
   }
   markers.reverse()
+  return { domain, x, y, dateTicks, doneCount, failedCount, path, dense, radius, markers }
+}
+
+export function ProgressChart({ series, metric, onOpenWorkout }: {
+  series: ProgressSeries
+  metric: ProgressMetric
+  onOpenWorkout: (point: ProgressPoint) => void
+}) {
+  const points = series.points
+  const [selectedId, setSelectedId] = useState<string>()
+  const gesture = useRef<{ x: number; y: number; initialId?: string; axis?: 'x' | 'y' } | null>(null)
+  const weightLabel = (point: ProgressPoint) => `${point.load} kg ${point.perHand ? 'per hand' : 'total'}`
+  const measureLabel = (point: ProgressPoint) => metric === 'load'
+    ? weightLabel(point)
+    : `${formatProgressValue(point.value)} ${point.perHand ? 'per hand' : 'total'}`
+  const pointLabel = (point: ProgressPoint) =>
+    `${formatPointDate(point.createdAt)} · ${measureLabel(point)} · ${point.reps} ${point.reps === 1 ? 'rep' : 'reps'} · ${point.result === 'success' ? 'Done' : 'Failed'}`
+  const chartLabel = metric === 'load' ? 'Logged weight' : 'Estimated one rep max'
+  const { domain, x, y, dateTicks, doneCount, failedCount, path, dense, radius, markers } =
+    useMemo(() => buildPlot(points), [points])
+  const latest = points[points.length - 1]
   const selection = markers.find(point => point.sessionId === selectedId)
   const selected = selection ?? latest
 

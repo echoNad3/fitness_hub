@@ -231,6 +231,28 @@ test('haptics follow the app interaction policy', async ({ page }) => {
   await expect.poll(() => hapticCalls(page), { timeout: 4_000 }).toEqual([[5000]])
 })
 
+test('touching a Home tile only enters pull-to-refresh after downward movement', async ({ page }) => {
+  const tile = page.getByRole('button', { name: /Progress Stats/ })
+  const pulling = await tile.evaluate(async el => {
+    const touch = (type: string, clientY: number) => {
+      const event = new Event(type, { bubbles: true, cancelable: true })
+      Object.defineProperty(event, 'touches', { value: [{ clientY }] })
+      el.dispatchEvent(event)
+    }
+    touch('touchstart', 100)
+    await new Promise(requestAnimationFrame)
+    const onTap = el.closest('.home')!.classList.contains('pulling')
+    touch('touchmove', 140)
+    await new Promise(requestAnimationFrame)
+    const onPull = el.closest('.home')!.classList.contains('pulling')
+    touch('touchcancel', 140)
+    return [onTap, onPull]
+  })
+  expect(pulling).toEqual([false, true])
+  await tile.click()
+  await expect(page.locator('.progress-filters')).toBeVisible()
+})
+
 test('main menu refreshes Android update info when returning or pulling down', async ({ page }) => {
   let latestBuild = 80
   await page.route('**/android-release.json*', async (route) => {

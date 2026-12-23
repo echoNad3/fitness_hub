@@ -567,8 +567,7 @@
   }
 }
 
-/* Thin drain bar along the bottom of the running timer — a glance shows how much rest is left
-   without reading the number. Width animates linearly between the 1s countdown ticks. */
+/* Keep the bar's layout fixed while the fill drains between countdown ticks. */
 .ws-dock-bar {
   position: absolute;
   right: 0;
@@ -584,7 +583,8 @@
   height: 100%;
   background: var(--accent);
   border-radius: 0 999px 999px 0;
-  transition: width 1000ms linear;
+  transform-origin: left;
+  transition: transform 1000ms linear;
 }
 
 .ws-dock-left {

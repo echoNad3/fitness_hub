@@ -3,13 +3,13 @@ import { CloudWriteConflictError } from './cloudWrite'
 import { canonicalRecoveryJson } from './recovery'
 import { recoveryReady, quarantinedIds } from './recoveryStorage'
 import { preserveDamagedAccount, watchWorkoutStorage, workoutOwner, workoutTimestamp, staleWorkoutTab, waitForWorkoutWrites, flagDamagedWorkout } from './workoutStorage'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ErrorBoundary } from './ErrorBoundary'
 import { useCallback, useEffectEvent } from 'react'
 // Load these with Home. An update can retire the old chunks while a workout is open offline.
 import WorkoutEditorList from './WorkoutEditorList'
 import ProgressAnalysisScreen from './ProgressAnalysisScreen'
-import type { ChangeEvent, ReactNode } from 'react'
+import type { ChangeEvent, ReactNode, Ref } from 'react'
 import './App.css'
 import './workout.css'
 import './home.css'
@@ -864,11 +864,8 @@ function App() {
   const restOwner = useRef(initialRestTimer?.sessionId ??
     (initialRestTimer && Object.values(committed.currentSessionByWorkout).length === 1
       ? Object.values(committed.currentSessionByWorkout)[0] : undefined))
-  const [restSeconds, setRestSeconds] = useState(() =>
-    initialRestTimer
-      ? restSecondsRemaining(initialRestTimer.endsAt, Date.now())
-      : DEFAULT_REST_SECONDS,
-  )
+  // The alarm must keep running on every screen. Only the visible dock needs to tick.
+  const restDisplay = useRef<((seconds: number) => void) | null>(null)
   // Length the running countdown started from — drives the dock's drain bar. Kept separately from
   // the active exercise's rest so tapping another exercise mid-rest doesn't skew the bar.
   const [restDuration, setRestDuration] = useState(initialRestTimer?.duration ?? DEFAULT_REST_SECONDS)
@@ -1409,7 +1406,6 @@ function App() {
         return
       }
       homePullStartRef.current = event.touches[0].clientY
-      setHomePulling(true)
     }
 
     const handleTouchMove = (event: TouchEvent) => {
@@ -1425,6 +1421,7 @@ function App() {
       if (event.cancelable) event.preventDefault()
       const distance = Math.min(HOME_REFRESH_MAX_PULL_PX, delta * 0.45)
       homePullDistanceRef.current = distance
+      setHomePulling(true)
       setHomePullDistance(distance)
     }
 
@@ -1930,20 +1927,19 @@ function App() {
         restEndsAtRef.current = null
         setRestRunning(false)
         setRestEndsAt(null)
-        setRestSeconds(data.restSeconds)
         removeStored(REST_TIMER_KEY)
         setRestNotificationMessage('')
         triggerRestDone()
         return
       }
-      setRestSeconds(remaining)
+      restDisplay.current?.(remaining)
     }
 
     updateTimer()
     const intervalId = window.setInterval(updateTimer, 1000)
 
     return () => window.clearInterval(intervalId)
-  }, [data.restSeconds, restEndsAt, restRunning])
+  }, [restEndsAt, restRunning])
 
   useEffect(() => {
     if (screen.name !== 'session') {
@@ -1965,6 +1961,7 @@ function App() {
         // change the draft identity while its recovery copy is being written.
         if (draftRef.current) return
         const y = Math.round(window.scrollY)
+        if ((scrollPositionsRef.current[screen.sessionId] ?? 0) === y) return
         setData((current) => ({
           ...current,
           scrollBySession: {
@@ -2087,7 +2084,16 @@ function App() {
     () => [...data.sessions].sort((a, b) => b.createdAt - a.createdAt),
     [data.sessions],
   )
-  const showHistoryProgram = new Set(data.sessions.map((session) => session.programId)).size > 1
+  const showHistoryProgram = useMemo(() =>
+    data.sessions.some(session => session.programId !== data.sessions[0].programId), [data.sessions])
+  const inProgress = screen.name === 'progress-analysis'
+  const completedSessionIds = useMemo(() => {
+    const ids = new Set<string>()
+    if (inProgress) {
+      for (const session of data.sessions) if (isSessionFinished(session)) ids.add(session.id)
+    }
+    return ids
+  }, [inProgress, data])
   const historyOptionsSession = historyOptionsSessionId
     ? data.sessions.find((session) => session.id === historyOptionsSessionId) ?? null
     : null
@@ -2096,9 +2102,9 @@ function App() {
   const activeProgramWorkouts = activeProgram.workoutIds
     .map((workoutId) => data.templates.find((template) => template.id === workoutId))
     .filter((workout): workout is WorkoutTemplate => Boolean(workout))
-  const currentWorkoutSession = data.sessions.find(
-    (session) => currentSessionIdsRef.has(session.id) && !isSessionClosed(session),
-  )
+  const currentWorkoutSession = currentSessionIdsRef.size
+    ? sortedSessions.find(session => currentSessionIdsRef.has(session.id) && !isSessionClosed(session))
+    : undefined
   const programsLocked = Boolean(currentWorkoutSession)
 
   const reorderGroups = (workoutId: WorkoutId, activeId: string, overId: string) => {
@@ -2566,7 +2572,7 @@ function App() {
     restAlertStartedRef.current = false
     haptics.cancelTimerAlert()
     setRestEndsAt(endsAt)
-    setRestSeconds(restSecondsRemaining(endsAt, Date.now()))
+    restDisplay.current?.(restSecondsRemaining(endsAt, Date.now()))
     setRestDuration(duration)
     if (!setStored(REST_TIMER_KEY, JSON.stringify({ endsAt, duration, sessionId: restOwner.current }))) {
       setStorageError(true)
@@ -2699,7 +2705,7 @@ function App() {
   }
 
   const renderMain = () => {
-    const resumable = sortedSessions.find((session) => currentSessionIdsRef.has(session.id) && !isSessionClosed(session))
+    const resumable = currentWorkoutSession
     const now = Date.now()
     const latestProgramSession = sortedSessions.find((session) => session.programId === activeProgram.id && session.createdAt <= now)
     const lastWorkoutIndex = activeProgramWorkouts.findIndex((workout) => workout.id === latestProgramSession?.workoutId)
@@ -2910,6 +2916,11 @@ function App() {
     const visibleCount = historyVisibleCount(sessions, olderHistoryPages, today)
     const visibleSessions = sessions.slice(0, visibleCount)
     const tracker = buildTrackerDays(visibleSessions, today)
+    // Share date formatters across cards, but pick up time zone changes on the next visit.
+    const thisYear = absoluteDateFormatter(false)
+    const otherYears = absoluteDateFormatter(true)
+    const formatDate = (time: number) => new Date(time).getFullYear() === today.getFullYear()
+      ? thisYear(time) : otherYears(time)
 
     return (
       <Page title={title} onBack={onBack}>
@@ -2957,11 +2968,10 @@ function App() {
             <div className="hist-list">
               {visibleSessions.map((session) => {
                 const workout = getSessionWorkout(session)
-                const doneCount = countDone(session)
-                // Count displayed slots (linked pairs collapse, hidden drop) — same base as countDone,
-                // so a finished session actually reads as finished.
-                const total = sessionSlots(session).length
-                const status = sessionHistoryStatus(session)
+                const slots = sessionSlots(session)
+                const doneCount = countDone(session, slots)
+                const total = slots.length
+                const status = sessionHistoryStatus(session, total > 0 && doneCount === total)
                 return (
                   <article
                     className={`hist-card ${highlightSession === session.id ? 'highlight' : ''}`}
@@ -2974,7 +2984,7 @@ function App() {
                     }}>
                       <span className="hist-main">
                         <strong>{workout.name}</strong>
-                        <small>{formatHistorySessionLine(session, showHistoryProgram)}</small>
+                        <small>{formatHistorySessionLine(session, showHistoryProgram, formatDate)}</small>
                         <small className="hist-ago">{formatRelative(session.createdAt)}</small>
                       </span>
                       <span className={`hist-chip ${status}`}>
@@ -3511,14 +3521,13 @@ function App() {
     </Page>
   )
 
-  const stopRestTimer = (resetTo = data.restSeconds) => {
+  const stopRestTimer = () => {
     if (!restRunning && restEndsAtRef.current === null) {
       return
     }
     setRestRunning(false)
     restEndsAtRef.current = null
     setRestEndsAt(null)
-    setRestSeconds(resetTo)
     restAlertStartedRef.current = false
     setRestNotificationMessage('')
     restAlarmActionRef.current += 1
@@ -3937,17 +3946,14 @@ function App() {
 
   const renderRestTimer = (activeRest: number) => (
     <section className={`ws-dock${restRunning ? ' running' : ''}${restPulse ? ' pulse' : ''}`} aria-label="Rest timer">
-      {restRunning ? (
+      {restRunning && restEndsAt !== null ? (
         <>
           <div className="ws-dock-time">
             <span className="ws-dock-left">
               <Icon name="clock" size={18} />
               Rest
             </span>
-            <strong>{formatTimer(restSeconds)}</strong>
-            <span className="ws-dock-bar" aria-hidden="true">
-              <i style={{ width: `${Math.max(0, Math.min(100, (restSeconds / Math.max(1, restDuration)) * 100))}%` }} />
-            </span>
+            <RestCountdown ref={restDisplay} endsAt={restEndsAt} duration={restDuration} />
           </div>
           <button className="ws-dock-cancel ws-dock-extend" type="button" onClick={extendRest}>
             +10s
@@ -3955,7 +3961,7 @@ function App() {
           <button
             className="ws-dock-cancel"
             type="button"
-            onClick={() => stopRestTimer(activeRest)}
+            onClick={stopRestTimer}
           >
             Stop
           </button>
@@ -3969,7 +3975,6 @@ function App() {
             restEndsAtRef.current = endsAt
             restDurationRef.current = activeRest
             restAlertStartedRef.current = false
-            setRestSeconds(activeRest)
             setRestDuration(activeRest)
             setRestEndsAt(endsAt)
             setRestRunning(true)
@@ -4931,7 +4936,7 @@ function App() {
             <ProgressAnalysisScreen
               templates={data.templates}
               sessions={data.sessions}
-              completedSessionIds={new Set(data.sessions.filter(isSessionFinished).map((session) => session.id))}
+              completedSessionIds={completedSessionIds}
               programs={data.programs}
               activeProgramId={data.activeProgramId}
               programOpen={progressProgramOpen}
@@ -5425,7 +5430,7 @@ function App() {
                     aria-valuemax={100}
                     aria-valuenow={displayedDownloadProgress}
                   >
-                    <i style={{ width: `${displayedDownloadProgress}%` }} />
+                    <i style={{ transform: `scaleX(${displayedDownloadProgress / 100})` }} />
                   </div>
                 </div>
               )}
@@ -5651,6 +5656,24 @@ function App() {
           )}
         </Dialog>
       )}
+    </>
+  )
+}
+
+function RestCountdown({ ref, endsAt, duration }: {
+  ref: Ref<(seconds: number) => void>
+  endsAt: number
+  duration: number
+}) {
+  const [seconds, setSeconds] = useState(() => restSecondsRemaining(endsAt, Date.now()))
+  useImperativeHandle(ref, () => setSeconds, [])
+  const fraction = Math.max(0, Math.min(1, seconds / Math.max(1, duration)))
+  return (
+    <>
+      <strong>{formatTimer(seconds)}</strong>
+      <span className="ws-dock-bar" aria-hidden="true">
+        <i style={{ transform: `scaleX(${fraction})` }} />
+      </span>
     </>
   )
 }
@@ -6090,12 +6113,14 @@ function getPreviousResultStreak(
   const key = JSON.stringify([session.id, groupId, variantId, data.baselineResults[variantId]])
   const cache = streakCache.get(data.sessions) ?? new Map<string, ReturnType<typeof resultStreak>>()
   if (cache.has(key)) return cache.get(key)!
-  const results = historyFor(data, workoutId)
-    .filter(candidate => candidate.createdAt < session.createdAt)
-    .flatMap((candidate) => {
-      const result = candidate.groupEntries[groupId]?.entries[variantId]?.result
-      return result ? [result] : []
-    })
+  const results: ResultStatus[] = []
+  for (const candidate of historyFor(data, workoutId)) {
+    if (candidate.createdAt >= session.createdAt) continue
+    const logged = candidate.groupEntries[groupId]?.entries[variantId]?.result
+    if (!logged) continue
+    if (results.length && results[0] !== logged) break
+    results.push(logged)
+  }
   const baseline = data.baselineResults[variantId]
 
   const result = resultStreak(results, baseline === 'missing' ? undefined : baseline)
@@ -6142,23 +6167,24 @@ function sessionSlots(session: WorkoutSession) {
   return currentSessionIdsRef.has(session.id) ? displayedGroups(getSessionWorkout(session).groups) : historySlots(session)
 }
 
-function countDone(session: WorkoutSession) {
-  return sessionSlots(session).filter(({ group }) => {
-    const groupEntry = session.groupEntries[group.id]
-    return Boolean(groupEntry?.entries[group.activeVariantId]?.result)
-  }).length
+function countDone(session: WorkoutSession, slots = sessionSlots(session)) {
+  let count = 0
+  for (const { group } of slots) {
+    if (session.groupEntries[group.id]?.entries[group.activeVariantId]?.result) count++
+  }
+  return count
 }
 
 // A session is completed when every displayed exercise has a logged result (done or failed).
 function isSessionFinished(session: WorkoutSession) {
-  const total = sessionSlots(session).length
-  return total > 0 && countDone(session) === total
+  const slots = sessionSlots(session)
+  return slots.length > 0 && countDone(session, slots) === slots.length
 }
 
 type SessionHistoryStatus = 'done' | 'ended-early' | 'unfinished'
 
-function sessionHistoryStatus(session: WorkoutSession): SessionHistoryStatus {
-  if (isSessionFinished(session)) {
+function sessionHistoryStatus(session: WorkoutSession, finished = isSessionFinished(session)): SessionHistoryStatus {
+  if (finished) {
     return 'done'
   }
   return session.endedEarly ? 'ended-early' : 'unfinished'
@@ -6196,11 +6222,12 @@ function buildTrackerDays(sessions: WorkoutSession[], today: Date): DayCell[] {
   }
 
   const days: DayCell[] = []
+  const dayLabel = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' })
   for (let i = 0; i < HISTORY_DAYS; i += 1) {
     const date = new Date(today)
     date.setDate(today.getDate() - i)
     const key = dayKey(date.getTime())
-    const label = i === 0 ? 'Today' : new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' }).format(date)
+    const label = i === 0 ? 'Today' : dayLabel.format(date)
     const daySessions = (byDay.get(key) ?? []).sort((a, b) => b.createdAt - a.createdAt)
     days.push({ key, label, weekdayLabel: WEEKDAY_LABELS[date.getDay()], sessions: daySessions })
   }
@@ -6330,11 +6357,11 @@ function plural(count: number, unit: string) {
   return `${count} ${unit}${count === 1 ? '' : 's'} ago`
 }
 
-function formatHistorySessionLine(session: WorkoutSession, includeProgram = false) {
+function formatHistorySessionLine(session: WorkoutSession, includeProgram = false, formatDate = formatAbsolute) {
   const recordedDuration = recordedWorkoutDuration(session)
   const duration = recordedDuration === null ? '' : ` · ${formatWorkoutDuration(recordedDuration)}`
   const program = includeProgram ? `${session.programName} · ` : ''
-  return `${program}${formatAbsolute(session.createdAt)}${duration}`
+  return `${program}${formatDate(session.createdAt)}${duration}`
 }
 
 function recordedWorkoutDuration(session: WorkoutSession) {
@@ -6348,15 +6375,19 @@ function formatMenuDate() {
 
 // Weekday, day, month and time — e.g. "Tue 24 Jun, 19:40". Shown alongside the relative label.
 function formatAbsolute(timestamp: number, includeSeconds = false) {
+  return absoluteDateFormatter(new Date(timestamp).getFullYear() !== new Date().getFullYear(), includeSeconds)(timestamp)
+}
+
+function absoluteDateFormatter(includeYear: boolean, includeSeconds = false) {
   return new Intl.DateTimeFormat(undefined, {
-    year: new Date(timestamp).getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
+    year: includeYear ? 'numeric' : undefined,
     weekday: 'short',
     day: 'numeric',
     month: 'short',
     hour: '2-digit',
     minute: '2-digit',
     second: includeSeconds ? '2-digit' : undefined,
-  }).format(timestamp)
+  }).format
 }
 
 export default App

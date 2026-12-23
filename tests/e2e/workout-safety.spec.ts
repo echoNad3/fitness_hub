@@ -28,6 +28,29 @@ async function start(page: Page) {
   await expect(button(page, 'Edit workout')).toBeVisible()
 }
 
+test('the rest bar animates without layout and resumes at the right time after visiting Progress', async ({ page }) => {
+  await start(page)
+  const now = new Date()
+  await page.clock.setFixedTime(now)
+  await button(page, /Rest timer Start/).click()
+  const bar = page.locator('.ws-dock-bar i')
+  const timer = await page.evaluate(() => JSON.parse(localStorage.getItem('fitness-hub-rest-timer')!))
+  expect.soft(await bar.evaluate(el => getComputedStyle(el).transitionProperty)).toBe('transform')
+  await button(page, 'Back').click()
+  await button(page, /Progress Stats/).click()
+  await page.clock.setFixedTime(new Date(timer.endsAt - 30_000))
+  await button(page, 'Back to Home').click()
+  await button(page, /Resume workout/).click()
+  await expect(page.locator('.ws-dock-time strong')).toHaveText('0:30')
+  await expect.poll(() => bar.evaluate(el =>
+    el.getBoundingClientRect().width / el.parentElement!.getBoundingClientRect().width,
+  )).toBeCloseTo(30 / timer.duration, 2)
+  await button(page, '+10s').click()
+  await expect(page.locator('.ws-dock-time strong')).toHaveText('0:40')
+  await button(page, 'Stop').click()
+  await expect(page.locator('.ws-dock-start')).toBeVisible()
+})
+
 test('editing never writes the draft, long notes wrap, click-only steppers work, and Stay reopens one workout', async ({ page }) => {
   await start(page)
   await button(page, 'Edit workout').click()

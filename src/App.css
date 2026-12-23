@@ -31,18 +31,33 @@
   /* Minimum comfortable tap target. */
   --tap: 48px;
 
-  /* Match the same viewport pixels on either side of a sticky control. Sizing the
-     glow against the page height made its reach depend on the length of History. */
+  /* The glow is only 360px high, regardless of the length of the page. */
+  --glow-height: 360px;
   --page-backdrop:
-    linear-gradient(90deg, var(--bg), transparent 16% 72%, var(--bg)) center top / min(100%, 460px) 360px no-repeat fixed,
-    radial-gradient(ellipse 340px 400px at 78% -48px, var(--page-glow), transparent) center top / min(100%, 460px) 360px no-repeat fixed,
+    linear-gradient(90deg, var(--bg), transparent 16% 72%, var(--bg)) center top / min(100%, 460px) var(--glow-height) no-repeat,
+    radial-gradient(ellipse 340px 400px at 78% -48px, var(--page-glow), transparent) center top / min(100%, 460px) var(--glow-height) no-repeat,
     var(--bg);
 }
 
-body,
+/* Fixed layers stay put while the content scrolls. A fixed background attachment
+   on the body or a sticky control repaints the page on every scroll frame. */
+body {
+  background: transparent;
+}
+
+body::before,
+.progress-filters::before {
+  content: '';
+  position: fixed;
+  inset: 0 0 auto;
+  height: var(--glow-height);
+  z-index: -1;
+  pointer-events: none;
+  background: var(--page-backdrop);
+}
+
 #root::before,
-.ws-header,
-.progress-filters {
+.ws-header {
   background: var(--page-backdrop);
 }
 
@@ -408,7 +423,8 @@ label.choice:focus-within {
   height: 100%;
   border-radius: inherit;
   background: var(--accent);
-  transition: width 80ms linear;
+  transform-origin: left;
+  transition: transform 80ms linear;
 }
 
 .account-status small {

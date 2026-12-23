@@ -2,6 +2,26 @@ import { expect } from '@playwright/test'
 import sharp from 'sharp'
 import { test } from './phone'
 
+test('scrolling does not invalidate fixed background images on the page or sticky controls', async ({ page }) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: /Progress Stats/ }).click()
+  await expect(page.locator('.progress-filters')).toBeVisible()
+  // Fixed attachment on a scroller forces a repaint on each frame in Chromium.
+  // Check the cause directly instead of timing frames on a shared CI machine.
+  const attachments = await page.evaluate(() => [
+    getComputedStyle(document.body),
+    getComputedStyle(document.querySelector('#root')!, '::before'),
+    getComputedStyle(document.querySelector('.progress-filters')!),
+    getComputedStyle(document.querySelector('.progress-filters')!, '::before'),
+  ].map(style => style.backgroundAttachment))
+  expect.soft(attachments.join(',')).not.toContain('fixed')
+  await page.getByRole('button', { name: 'Back to Home' }).click()
+  await page.getByRole('button', { name: /Start workout/ }).click()
+  await page.getByRole('button', { name: /Up next Workout A/ }).click()
+  expect(await page.locator('.ws-header').evaluate(el => getComputedStyle(el).backgroundAttachment))
+    .not.toContain('fixed')
+})
+
 test('the time filter keeps the page glow before and during scroll', async ({ page }) => {
   await page.goto('/')
   await page.getByRole('button', { name: /Progress Stats/ }).click()
@@ -27,6 +47,31 @@ test('the time filter keeps the page glow before and during scroll', async ({ pa
   expect(await filters.evaluate(el => el.getBoundingClientRect().top)).toBeCloseTo(inset)
   await filters.getByRole('button').first().click()
   await expect(filters.getByRole('button').first()).toHaveAttribute('aria-pressed', 'true')
+})
+
+test('Progress rows use the same press feedback as Home and respect reduced motion', async ({ page }) => {
+  await page.goto('/')
+  const home = page.getByRole('button', { name: /Progress Stats/ })
+  const press = async (button: typeof home) => {
+    await button.hover()
+    await page.mouse.down()
+    const transform = await button.evaluate(async el => {
+      await Promise.all(el.getAnimations().map(animation => animation.finished))
+      return getComputedStyle(el).transform
+    })
+    await page.mouse.up()
+    return transform
+  }
+  await page.getByRole('button', { name: /Start workout/ }).click()
+  await page.getByRole('button', { name: /Up next Workout A/ }).click()
+  await page.locator('.ws-item.open').getByRole('button', { name: 'Failed' }).click()
+  await page.getByRole('button', { name: 'Back', exact: true }).click()
+  const feedback = await press(home)
+  expect(feedback).not.toBe('none')
+  expect(await press(page.locator('.progress-row'))).toBe(feedback)
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  const attempt = page.locator('.progress-latest-attempt')
+  expect(await attempt.evaluate(el => parseFloat(getComputedStyle(el).transitionDuration))).toBeLessThan(0.001)
 })
 
 test('two consecutive training days have two distinct chart dates', async ({ page }) => {

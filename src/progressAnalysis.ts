@@ -146,6 +146,29 @@ export function progressPeriodLabel(period: ProgressPeriod) {
   return PROGRESS_PERIODS.find((option) => option.value === period)?.ariaLabel ?? 'All history'
 }
 
+function progressCutoff(period: ProgressPeriod, now: number) {
+  return period === 'all' ? Number.NEGATIVE_INFINITY : now - PERIOD_MILLISECONDS[period]
+}
+
+// The list already has chronological, program-scoped loads with future attempts excluded.
+// Reuse those points for range changes and convert only the open chart to estimated 1RM.
+export function progressInRange(series: ProgressSeries, period: ProgressPeriod, now: number) {
+  if (period === 'all') return series
+  const cutoff = progressCutoff(period, now)
+  const first = series.points.findIndex(point => point.createdAt >= cutoff)
+  if (first < 0) return undefined
+  return first === 0 ? series : { ...series, points: series.points.slice(first) }
+}
+
+export function estimatedSeries(loads: ProgressSeries) {
+  const points: ProgressPoint[] = []
+  for (const point of loads.points) {
+    const value = estimateOneRepMax(point.load, point.reps)
+    if (value !== null) points.push({ ...point, value })
+  }
+  return points.length ? { ...loads, points } : undefined
+}
+
 export type ProgressStats = {
   total: number
   completionRate: number
@@ -160,7 +183,7 @@ export function buildProgressStats(
   now: number,
   programId: string | 'all' = 'all',
 ): ProgressStats {
-  const cutoff = period === 'all' ? Number.NEGATIVE_INFINITY : now - PERIOD_MILLISECONDS[period]
+  const cutoff = progressCutoff(period, now)
   const history = sessions.filter(
     session => session.createdAt <= now && (programId === 'all' || session.programId === programId),
   )
@@ -188,10 +211,7 @@ export function buildProgressSeries(
   sessions: readonly ProgressSession[],
   options: ProgressOptions,
 ): ProgressSeries[] {
-  const cutoff =
-    options.period === 'all'
-      ? Number.NEGATIVE_INFINITY
-      : options.now - PERIOD_MILLISECONDS[options.period]
+  const cutoff = progressCutoff(options.period, options.now)
   const chronologicalSessions = sessions
     .filter(
       (session) =>

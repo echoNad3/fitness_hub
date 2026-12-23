@@ -4,7 +4,9 @@ import { loadProgressPreferences, saveProgressPreferences } from '../src/progres
 import {
   buildProgressSeries,
   buildProgressStats,
+  estimatedSeries,
   estimateOneRepMax,
+  progressInRange,
   ONE_REP_MAX_PERCENTAGES,
   totalExerciseLoad,
 } from '../src/progressAnalysis.ts'
@@ -80,6 +82,26 @@ function session(
     },
   }
 }
+
+test('filtering indexed loads matches rebuilding each chart and leaves all attempts intact', () => {
+  const sessions = [
+    session('older', 361, 25, 10, 'success', false),
+    session('boundary', 90, 30, 7, 'failure', true),
+    session('bad-reps', 1, 35, 31, 'success'),
+    session('future', -1, 40, 8, 'success'),
+  ]
+  const [loads] = buildProgressSeries(templates, sessions, { metric: 'load', period: 'all', now: NOW })
+  for (const period of ['3-months', '6-months', '1-year', 'all'] as const) {
+    const range = progressInRange(loads, period, NOW)!
+    assert.deepEqual(range, buildProgressSeries(templates, sessions, { metric: 'load', period, now: NOW })[0])
+    assert.deepEqual(estimatedSeries(range), buildProgressSeries(templates, sessions, {
+      metric: 'estimated-1rm', period, now: NOW,
+    })[0])
+  }
+  assert.equal(estimatedSeries(progressInRange(loads, '3-months', NOW + DAY)!), undefined)
+  assert.equal(progressInRange(loads, '3-months', NOW + 100 * DAY), undefined)
+  assert.deepEqual(loads.points.map(p => p.sessionId), ['older', 'boundary', 'bad-reps'])
+})
 
 test('the supplied 1RM percentage table is complete and exact at key points', () => {
   assert.equal(ONE_REP_MAX_PERCENTAGES.length, 30)

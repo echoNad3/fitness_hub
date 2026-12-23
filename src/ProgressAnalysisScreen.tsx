@@ -1,9 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Dialog } from './Dialog'
 import { haptics } from './haptics'
 import { ProgressChart } from './ProgressChart'
 import {
-  buildProgressStats, buildProgressSeries, PROGRESS_PERIODS, progressPeriodLabel, type ProgressPoint,
+  buildProgressStats, buildProgressSeries, estimatedSeries, progressInRange, PROGRESS_PERIODS,
+  progressPeriodLabel, type ProgressPoint,
 } from './progressAnalysis'
 import { loadProgressPreferences, saveProgressPreferences, type ProgressPreferences } from './progressPreferences'
 import { CATEGORIES, categoryLabel, muscleColor } from './workoutPresentation'
@@ -31,37 +32,37 @@ export default function ProgressAnalysisScreen({
   const [view, setView] = useState(() => loadProgressPreferences(activeProgramId))
   const listScroll = useRef(0)
   const { metric, period } = view
-  const historicalPrograms = sessions.reduce<Array<{ id: string; name: string }>>((items, session) => {
-    if (!session.programId || items.some((item) => item.id === session.programId) || programs.some((item) => item.id === session.programId)) return items
-    return [...items, { id: session.programId, name: `${session.programName || 'Program'} (deleted)` }]
-  }, [])
-  const programOptions = [...programs, ...historicalPrograms]
+  const programOptions = useMemo(() => {
+    const options = new Map(programs.map(program => [program.id, program]))
+    for (const { programId, programName } of sessions) {
+      if (programId && !options.has(programId)) {
+        options.set(programId, { id: programId, name: `${programName || 'Program'} (deleted)` })
+      }
+    }
+    return [...options.values()]
+  }, [programs, sessions])
   const programId = view.programId === 'all' || programOptions.some((item) => item.id === view.programId)
     ? view.programId : activeProgramId
   const selectedProgramLabel = programId === 'all'
     ? 'All programs' : programOptions.find((item) => item.id === programId)?.name ?? 'Current program'
   const now = Date.now()
-  const options = { period, programId, now }
-  const allLoads = buildProgressSeries(templates, sessions, { ...options, period: 'all', metric: 'load' })
-  const loads = period === 'all' ? allLoads : buildProgressSeries(templates, sessions, { ...options, metric: 'load' })
-  const byExercise = new Map(loads.map(series => [series.exerciseId, series]))
+  // Keep the index across filters, chart navigation and unrelated renders. If the device
+  // clock is behind a saved workout, recheck eligibility against the actual time.
+  const through = sessions.some(session => session.createdAt > now) ? now : Infinity
+  const allLoads = useMemo(() => {
+    const loads = buildProgressSeries(templates, sessions, { period: 'all', metric: 'load', programId, now: through })
+    // Keep the familiar workout order. Replaced and retired lifts remain accessible below it.
+    const order = new Map(templates.flatMap(template => template.groups.flatMap(group =>
+      group.variants.map(variant => variant.id),
+    )).map((id, index) => [id, index]))
+    const rank = (series: typeof loads[number]) => order.get(series.points[0].variantId) ?? Infinity
+    return loads.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name))
+  }, [templates, sessions, programId, through])
   const selectedOption = allLoads.find(series => series.exerciseId === exerciseId)
-  const rangeLoadSeries = exerciseId ? byExercise.get(exerciseId) : undefined
-  const selectedSeries = !exerciseId || metric === 'load' ? rangeLoadSeries
-    : buildProgressSeries(templates, sessions, { ...options, metric }).find(item => item.exerciseId === exerciseId)
-
-  // Keep the familiar workout order. Replaced and retired lifts remain accessible below it.
-  const order = new Map(templates.flatMap(template => template.groups.flatMap(group =>
-    group.variants.map(variant => variant.id),
-  )).map((id, index) => [id, index]))
-  const rank = (series: typeof allLoads[number]) => order.get(series.points[0].variantId) ?? Infinity
-  const occurrences = new Map<string, number>()
-  for (const series of allLoads) occurrences.set(series.name, (occurrences.get(series.name) ?? 0) + 1)
-  allLoads.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name))
-
-  const stats = buildProgressStats(sessions, completedSessionIds, period, now, programId)
+  const rangeLoadSeries = selectedOption && progressInRange(selectedOption, period, now)
+  const selectedSeries = rangeLoadSeries && metric === 'estimated-1rm' ? estimatedSeries(rangeLoadSeries) : rangeLoadSeries
   const periodLabel = progressPeriodLabel(period)
-  const hasAnyAttempts = sessions.some((session) => Object.values(session.groupEntries).some((group) =>
+  const hasAnyAttempts = allLoads.length > 0 || sessions.some((session) => Object.values(session.groupEntries).some((group) =>
     Object.values(group.entries).some((entry) => entry.result),
   ))
   const emptyText = selectedOption && rangeLoadSeries?.points.length && metric === 'estimated-1rm'
@@ -119,6 +120,9 @@ export default function ProgressAnalysisScreen({
     )
   }
 
+  const stats = buildProgressStats(sessions, completedSessionIds, period, now, programId)
+  const occurrences = new Map<string, number>()
+  for (const series of allLoads) occurrences.set(series.name, (occurrences.get(series.name) ?? 0) + 1)
   return (
     <>
       {programOptions.length > 1 && (
@@ -172,7 +176,7 @@ export default function ProgressAnalysisScreen({
                           <small>{item.workoutName}{programId === 'all' && ` · ${item.programName}`}</small>
                         )}
                       </span>
-                      <TrendPreview points={byExercise.get(item.exerciseId)?.points ?? []} />
+                      <TrendPreview points={progressInRange(item, period, now)?.points ?? []} />
                     </button>
                   ))}
                 </div>
