@@ -4,7 +4,7 @@ import { haptics } from './haptics'
 import { ProgressChart } from './ProgressChart'
 import {
   buildProgressStats, buildProgressSeries, estimatedSeries, progressInRange, PROGRESS_PERIODS,
-  progressPeriodLabel, type ProgressPoint,
+  type ProgressPoint,
 } from './progressAnalysis'
 import { loadProgressPreferences, saveProgressPreferences, type ProgressPreferences } from './progressPreferences'
 import { CATEGORIES, categoryLabel, muscleColor } from './workoutPresentation'
@@ -61,7 +61,6 @@ export default function ProgressAnalysisScreen({
   const selectedOption = allLoads.find(series => series.exerciseId === exerciseId)
   const rangeLoadSeries = selectedOption && progressInRange(selectedOption, period, now)
   const selectedSeries = rangeLoadSeries && metric === 'estimated-1rm' ? estimatedSeries(rangeLoadSeries) : rangeLoadSeries
-  const periodLabel = progressPeriodLabel(period)
   const hasAnyAttempts = allLoads.length > 0 || sessions.some((session) => Object.values(session.groupEntries).some((group) =>
     Object.values(group.entries).some((entry) => entry.result),
   ))
@@ -88,35 +87,52 @@ export default function ProgressAnalysisScreen({
     void haptics.selection()
   }
 
+  const periodFilter = (
+    <div className="progress-filters">
+      <div className="ex-segment progress-period" role="group" aria-label="Progress time period">
+        {PROGRESS_PERIODS.map((item) => (
+          <button className={period === item.value ? 'sel' : undefined} key={item.value} type="button"
+            aria-label={item.ariaLabel} aria-pressed={period === item.value}
+            onClick={() => select({ period: item.value })}>
+            {item.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  )
+
   if (exerciseId) {
     return (
-      <section className="progress-card" aria-label="Exercise progress">
-        <small className="progress-context">{periodLabel} · {attemptLabel}</small>
-        {selectedOption && (
-          <div className="ex-segment progress-measure" role="group" aria-label="Progress measure">
-            {([['load', 'Logged weight'], ['estimated-1rm', 'Estimated 1RM']] as const).map(([item, label]) => (
-              <button className={metric === item ? 'sel' : undefined} type="button" key={item}
-                aria-pressed={metric === item} onClick={() => select({ metric: item })}>{label}</button>
-            ))}
-          </div>
-        )}
-
-        {selectedSeries ? (
-          <ProgressChart key={`${selectedSeries.exerciseId}:${period}`} series={selectedSeries} metric={metric} onOpenWorkout={onOpenWorkout} />
-        ) : (
-          <>
-            <div className="progress-empty-chart" role="img" aria-label={emptyText}>
-              <span /><span /><span /><span />
-              <strong>{emptyText}</strong>
+      <>
+        {periodFilter}
+        <section className="progress-card" aria-label="Exercise progress">
+          {selectedOption && (
+            <div className="ex-segment progress-measure" role="group" aria-label="Progress measure">
+              {([['load', 'Logged weight'], ['estimated-1rm', 'Estimated 1RM']] as const).map(([item, label]) => (
+                <button className={metric === item ? 'sel' : undefined} type="button" key={item}
+                  aria-pressed={metric === item} onClick={() => select({ metric: item })}>{label}</button>
+              ))}
             </div>
-            {selectedOption && !rangeLoadSeries && period !== 'all' && (
-              <div className="progress-empty">
-                <button className="progress-text-action" type="button" onClick={() => select({ period: 'all' })}>Show all history</button>
+          )}
+
+          <span className="progress-context">{attemptLabel}</span>
+          {selectedSeries ? (
+            <ProgressChart key={`${selectedSeries.exerciseId}:${period}`} series={selectedSeries} metric={metric} onOpenWorkout={onOpenWorkout} />
+          ) : (
+            <>
+              <div className="progress-empty-chart" role="img" aria-label={emptyText}>
+                <span /><span /><span /><span />
+                <strong>{emptyText}</strong>
               </div>
-            )}
-          </>
-        )}
-      </section>
+              {selectedOption && !rangeLoadSeries && period !== 'all' && (
+                <div className="progress-empty">
+                  <button className="progress-text-action" type="button" onClick={() => select({ period: 'all' })}>Show all history</button>
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      </>
     )
   }
 
@@ -133,17 +149,7 @@ export default function ProgressAnalysisScreen({
         </button>
       )}
 
-      <div className="progress-filters">
-        <div className="ex-segment progress-period" role="group" aria-label="Progress time period">
-          {PROGRESS_PERIODS.map((item) => (
-            <button className={period === item.value ? 'sel' : undefined} key={item.value} type="button"
-              aria-label={item.ariaLabel} aria-pressed={period === item.value}
-              onClick={() => select({ period: item.value })}>
-              {item.label}
-            </button>
-          ))}
-        </div>
-      </div>
+      {periodFilter}
       <section className="progress-summary" aria-label="Workout summary">
         <div className="hist-stats" aria-label="Workout stats">
           <div className="hist-stat"><strong>{stats.total}</strong><span>Workouts</span></div>

@@ -186,7 +186,7 @@
   display: block;
 }
 
-.progress-context,
+.progress-row .progress-context,
 .progress-row small {
   display: block;
   color: var(--muted);
@@ -196,6 +196,13 @@
 
 .progress-context {
   text-align: center;
+}
+
+.progress-card > .progress-context {
+  color: var(--text);
+  font-size: var(--fs-label);
+  font-weight: var(--fw-semibold);
+  font-variant-numeric: tabular-nums;
 }
 
 .progress-title {
@@ -357,21 +364,17 @@
 }
 
 .progress-latest-main > small {
-  color: var(--quiet);
-  font-size: var(--fs-caption);
-  font-weight: var(--fw-bold);
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
+  font-weight: var(--fw-medium);
 }
 
 .progress-latest-main > strong {
-  font-size: var(--fs-label);
+  font-size: var(--fs-body);
+  font-weight: var(--fw-bold);
 }
 
-.progress-latest-main > span {
-  color: var(--muted);
-  font-size: var(--fs-meta);
-  line-height: 1.35;
+.progress-latest-main em {
+  font-size: var(--fs-label);
+  font-weight: var(--fw-semibold);
 }
 
 .result-done { color: var(--success); font-style: normal; }

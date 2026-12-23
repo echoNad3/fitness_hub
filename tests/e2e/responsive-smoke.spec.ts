@@ -957,7 +957,24 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await page.screenshot({ path: testInfo.outputPath('progress-list.png'), fullPage: true })
   await press.click()
   await expect(page.getByRole('heading', { name: 'Incline Dumbbell Press' })).toBeVisible()
-  await expect(page.locator('.progress-context')).toContainText('3 attempts')
+  const count = page.locator('.progress-context')
+  await expect(count).toHaveText('3 attempts')
+  await expect(page.getByRole('button', { name: 'All history' })).toHaveAttribute('aria-pressed', 'true')
+  const [range, measure, label, plot] = await Promise.all([
+    page.locator('.progress-period').boundingBox(), page.locator('.progress-measure').boundingBox(),
+    count.boundingBox(), page.locator('.progress-chart').boundingBox(),
+  ])
+  expect(range!.y + range!.height).toBeLessThan(measure!.y)
+  expect(measure!.y + measure!.height).toBeLessThan(label!.y)
+  expect(label!.y + label!.height).toBeLessThan(plot!.y)
+  await expect(count).toHaveCSS('text-align', 'center')
+  await expect(count).toHaveCSS('color', await page.locator('h1').evaluate(el => getComputedStyle(el).color))
+  await expect(count).toHaveCSS('font-size', await page.locator('.progress-measure button').first().evaluate(el => getComputedStyle(el).fontSize))
+  await page.getByRole('button', { name: 'Last 3 months' }).click()
+  await expect(count).toHaveText('2 attempts')
+  await expect(page.locator('.progress-point')).toHaveCount(2)
+  await page.getByRole('button', { name: 'All history' }).click()
+  await expect(count).toHaveText('3 attempts')
   const styles = await page.locator('.progress-point').evaluateAll(nodes => nodes.map(node => {
     const { fill, stroke } = getComputedStyle(node)
     return { fill, stroke }
@@ -976,7 +993,8 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await expect(page.locator('.progress-latest-attempt')).toContainText('36 kg per hand · Failed')
   await expect(page.locator('.progress-latest-attempt')).not.toContainText('8 reps')
   await page.locator('.progress-point').nth(1).click()
-  await expect(page.locator('.progress-latest-main > small')).toHaveText('Selected attempt')
+  const selectedDate = (await page.locator('.progress-point title').nth(1).textContent())!.split(' · ')[0]
+  await expect(page.locator('.progress-latest-main > small')).toHaveText(`Selected attempt · ${selectedDate}`)
   await expect(page.locator('.progress-latest-attempt')).toContainText('34 kg per hand · Done')
   await expect(page.locator('.progress-period-change')).toHaveCount(0)
   const firstPoint = await page.locator('.progress-point').first().boundingBox()
@@ -1007,7 +1025,9 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await fly.click()
   await expect(page.locator('.progress-chart')).toHaveCount(1)
   await expect(page.locator('.progress-point')).toHaveCount(1)
-  await expect(page.locator('.progress-latest-main > small')).toHaveText('Latest attempt')
+  const latestDate = (await page.locator('.progress-point title').textContent())!.split(' · ')[0]
+  await expect(page.locator('.progress-latest-main > small')).toHaveText(`Latest attempt · ${latestDate}`)
+  await expect(count).toHaveText('1 attempt')
   await expect(page.locator('.progress-latest-attempt')).toContainText('12.3 kg total')
   await expect(page.getByText('View previous attempts')).toHaveCount(0)
 
@@ -1108,7 +1128,7 @@ test('dragging a crowded chart always selects a visible dot in both measures', a
     await expect(cursor).toHaveCount(1)
     expect(await cursor.getAttribute('x1')).toBe(await dots.nth(3).getAttribute('cx'))
     const date = (await dots.nth(3).locator('title').textContent())!.split(' · ')[0]
-    await expect(page.locator('.progress-latest-main strong')).toHaveText(date)
+    await expect(page.locator('.progress-latest-main > small')).toHaveText(`Selected attempt · ${date}`)
     await page.locator('.progress-attempts summary').click()
     await expect(page.locator('.progress-attempt-list button')).toHaveCount(6)
     await expect(page.locator('.progress-attempt-list .result-failed')).toHaveCount(1)

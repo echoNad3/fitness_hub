@@ -142,10 +142,6 @@ export function estimateOneRepMax(load: number, reps: number) {
   return roundAnalysisValue(load / percentage)
 }
 
-export function progressPeriodLabel(period: ProgressPeriod) {
-  return PROGRESS_PERIODS.find((option) => option.value === period)?.ariaLabel ?? 'All history'
-}
-
 function progressCutoff(period: ProgressPeriod, now: number) {
   return period === 'all' ? Number.NEGATIVE_INFINITY : now - PERIOD_MILLISECONDS[period]
 }

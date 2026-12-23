@@ -212,9 +212,12 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
 
       <button className="progress-latest-attempt" type="button" onClick={() => onOpenWorkout(selected)}>
         <span className="progress-latest-main">
-          <small>{selected === latest ? 'Latest attempt' : 'Selected attempt'}</small>
-          <strong>{formatPointDate(selected.createdAt)}</strong>
-          <span>{measureLabel(selected)} · <em className={selected.result === 'success' ? 'result-done' : 'result-failed'}>{selected.result === 'success' ? 'Done' : 'Failed'}</em></span>
+          <small>
+            {selected === latest ? 'Latest attempt' : 'Selected attempt'} · <time dateTime={new Date(selected.createdAt).toISOString()}>{formatPointDate(selected.createdAt)}</time>
+          </small>
+          <strong>
+            {measureLabel(selected)} · <em className={selected.result === 'success' ? 'result-done' : 'result-failed'}>{selected.result === 'success' ? 'Done' : 'Failed'}</em>
+          </strong>
         </span>
         <span className="progress-picker-chevron progress-latest-chevron" aria-hidden="true" />
       </button>
