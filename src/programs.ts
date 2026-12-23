@@ -136,6 +136,24 @@ export function snapshotWorkoutForSession(template: WorkoutTemplate, session: Se
   return snapshot
 }
 
+// Saved snapshots already belong to this session. Keep the existing record if it
+// is complete and no entry values still need to be folded into it.
+function hasCurrentSnapshot(session: SessionLike): session is Required<SessionLike> {
+  if (!session.workoutSnapshot || !session.programId ||
+      !session.programName || session.programName !== session.programName.trim() ||
+      !session.workoutName || session.workoutName !== session.workoutName.trim()) return false
+  return session.workoutSnapshot.groups.every(group => {
+    const saved = session.groupEntries[group.id]
+    if (!saved) return true
+    return saved.activeVariantId === group.activeVariantId && group.variants.every(variant => {
+      const entry = saved.entries[variant.id]
+      return !entry || (entry.weight === variant.weight &&
+        (entry.setup ?? variant.setup) === variant.setup && (entry.sets ?? variant.sets) === variant.sets &&
+        (entry.reps ?? variant.reps) === variant.reps && (entry.perHand ?? variant.perHand) === variant.perHand)
+    })
+  })
+}
+
 export function migrateSessionPrograms<T extends SessionLike>(
   sessions: readonly T[],
   templates: readonly WorkoutTemplate[],
@@ -143,6 +161,7 @@ export function migrateSessionPrograms<T extends SessionLike>(
 ): Array<T & Required<Pick<SessionLike, 'programId' | 'programName' | 'workoutName' | 'workoutSnapshot'>>> {
   const templateById = new Map(templates.map((template) => [template.id, template]))
   return sessions.map((session) => {
+    if (hasCurrentSnapshot(session)) return session
     const currentProgram =
       (session.programId && programs.find((program) => program.id === session.programId)) ||
       programForWorkout(programs, session.workoutId) ||

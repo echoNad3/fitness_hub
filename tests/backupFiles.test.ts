@@ -8,6 +8,7 @@ import {
   MAX_BACKUP_BYTES,
   normalizeBackupContents,
   saveBackupFile,
+  splitBackupFiles,
 } from '../src/backupFiles.ts'
 
 test('backup filenames are stable and filesystem-safe', () => {
@@ -17,6 +18,33 @@ test('backup filenames are stable and filesystem-safe', () => {
 test('empty or oversized exports fail before creating a download', async () => {
   await assert.rejects(saveBackupFile('', 'backup.json'), /empty or too large/)
   await assert.rejects(saveBackupFile('a'.repeat(MAX_BACKUP_BYTES + 1), 'backup.json'), /empty or too large/)
+})
+
+test('split files preserve every session and keep open-session pointers with their owner', () => {
+  const data = {
+    sessions: Array.from({ length: 5 }, (_, i) => ({ id: 's' + i, setup: 'ā'.repeat(90) })),
+    currentSessionByWorkout: { A: 's3' },
+    expandedBySession: { s1: 'press', s3: 'row' },
+    scrollBySession: { s1: 15 },
+    programs: [{ id: 'plan' }],
+  }
+  const limit = 610
+  const files = splitBackupFiles(data, limit)
+  assert.ok(files.length > 1)
+  assert.ok(files.every(file => backupByteLength(file) <= limit))
+  const parts = files.map(file => JSON.parse(file))
+  assert.deepEqual(parts.flatMap(part => part.sessions), data.sessions)
+  for (const part of parts) {
+    const ids = new Set(part.sessions.map((session: { id: string }) => session.id))
+    assert.deepEqual(part.programs, data.programs)
+    assert.deepEqual(part.currentSessionByWorkout, ids.has('s3') ? { A: 's3' } : {})
+    assert.deepEqual(part.scrollBySession, ids.has('s1') ? { s1: 15 } : {})
+    assert.deepEqual(Object.keys(part.expandedBySession), ['s1', 's3'].filter(id => ids.has(id)))
+  }
+  const bytes = backupByteLength(JSON.stringify({ ...data, partialHistory: true }))
+  assert.equal(splitBackupFiles(data, bytes).length, 1)
+  assert.equal(splitBackupFiles(data, bytes - 1).length, 2)
+  assert.throws(() => splitBackupFiles(data, 20), /exceeds/)
 })
 
 test('an Android shell without the file bridge never uses a blob download', async () => {

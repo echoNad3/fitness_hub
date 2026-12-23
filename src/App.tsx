@@ -72,6 +72,7 @@ import {
   normalizeBackupContents,
   openNativeBackupFile,
   saveBackupFile,
+  splitBackupFiles,
 } from './backupFiles'
 import { hideLaunchScreen } from './launchScreen'
 import { checkForAppUpdate, prepareAppUpdate } from './pwaUpdates'
@@ -94,7 +95,7 @@ import {
 } from './recovery'
 import { missingRecoveryIds, pendingRecoveryUploads, preserveBeforeCloudReplacement } from './recoverySync'
 import { recoveryStorageUsage } from './recoveryStorage'
-import { getWorkoutDataRaw, persistWorkoutData, workoutDataLoadedSafely } from './workoutStorage'
+import { readWorkoutData, persistWorkoutData, workoutDataLoadedSafely } from './workoutStorage'
 import { historyVisibleCount, HISTORY_DAYS } from './historyPagination'
 import type { ExerciseVariant, PreviousResult, ResultStatus, WorkoutId } from './workoutTypes'
 import { categoryLabel, muscleColor, muscleColorStyle } from './workoutPresentation'
@@ -249,6 +250,7 @@ type AppUpdateUiState =
 // last-write-wins) from a first sign-in to an account that already has data while this device holds
 // its own unsynced changes (→ ask the user which to keep instead of silently overwriting one).
 const SYNCED_ACCOUNT_KEY = 'fitness-hub-v1-synced-account'
+const SYNCED_VERSION_KEY = 'fitness-hub-v1-synced-version:'
 // When this device last completed a successful cloud sync (push or pull), for the account UI.
 const LAST_SYNCED_KEY = 'fitness-hub-v1-last-synced'
 const REST_TIMER_KEY = 'fitness-hub-rest-timer'
@@ -880,6 +882,7 @@ function App() {
   const [backupMessage, setBackupMessage] = useState<{ target: 'export' | 'import'; text: string; error?: boolean } | null>(null)
   const backupRequest = useRef(0)
   const [backupBusy, setBackupBusy] = useState<'export' | 'import' | null>(null)
+  const [backupParts, setBackupParts] = useState<{ source: AppData; files: string[]; index: number; filename: string } | null>(null)
   const [archive, setRecoveryStore] = useState<RecoveryStore>(() => loadRecoveryStore(isValidBackup))
   const recoveryStore = useMemo(() => ({ ...archive, copies: archive.copies.filter(copy =>
     !copy.owner || copy.owner === cloudUser?.id) }), [archive, cloudUser?.id])
@@ -983,8 +986,15 @@ function App() {
   cloudUserRef.current = cloudUser
   const recoveryStoreRef = useRef(archive)
   const lastPersistedDataRef = useRef<AppData | null>(null)
-  const syncedVersion = useRef<string | null>(null)
+  // Supabase may return the same instant with +00:00 instead of Z.
+  const syncedVersion = useRef<number | null>(null)
   const syncReadyRef = useRef(false)
+  // On an offline cold start the first account read can fail. Preserve an
+  // existing association for that same signed-in user, never assign a new one.
+  const ownerForEdit = () => {
+    const userId = cloudUserRef.current?.id
+    return userId && (syncReadyRef.current || workoutBelongsTo(userId)) ? userId : null
+  }
   const queueCloudPushRef = useRef<() => void>(() => undefined)
   const queueRecoverySyncRef = useRef<() => void>(() => undefined)
   const [initialSyncTimestamp] = useState(() => {
@@ -1104,7 +1114,7 @@ function App() {
     commitLock.current = true
     try {
       const now = remoteTime ?? nextLocalTimestamp(localUpdatedAtRef.current, Date.now())
-      const owner = remoteTime !== undefined || syncReadyRef.current ? cloudUserRef.current?.id ?? null : null
+      const owner = remoteTime !== undefined ? cloudUserRef.current?.id ?? null : ownerForEdit()
       const ok = await persistWorkoutData(next, now, owner, guard, repair)
       if (!ok) {
         setStorageError(true)
@@ -1503,7 +1513,7 @@ function App() {
     if (staleWorkoutTab()) return window.location.reload()
     if (!workoutDataLoadedSafely()) return
     const payload = committedRef.current
-    const saved = await persistWorkoutData(payload, localUpdatedAtRef.current, syncReadyRef.current ? cloudUserRef.current?.id ?? null : null)
+    const saved = await persistWorkoutData(payload, localUpdatedAtRef.current, ownerForEdit())
     if (committedRef.current !== payload) return
     setStorageError(!saved)
     unsaved.current = !saved
@@ -1520,7 +1530,7 @@ function App() {
       unsaved.current = true
     }
     const updatedAt = localUpdatedAtRef.current
-    const owner = changed ? (syncReadyRef.current ? cloudUserRef.current?.id ?? null : null) : workoutOwner()
+    const owner = changed ? ownerForEdit() : workoutOwner()
     void persistWorkoutData(committed, updatedAt, owner).then(saved => {
       if (previous && saved && changed && previous.sessions !== committed.sessions) {
         const closed = new Set(previous.sessions.filter(s => s.finishedAt !== undefined).map(s => s.id))
@@ -1566,7 +1576,8 @@ function App() {
       if (cloudUserRef.current?.id !== user?.id) {
         accountGeneration.current++
         syncReadyRef.current = false
-        syncedVersion.current = null
+        syncedVersion.current = user && workoutBelongsTo(user.id)
+          ? Number(getStored(SYNCED_VERSION_KEY + user.id)) || null : null
         repairVersion.current = null
         choiceRef.current = null
         setSyncConflict(null)
@@ -1614,6 +1625,11 @@ function App() {
     let cancelled = false
     const generation = accountGeneration.current
     const active = () => !cancelled && cloudUserRef.current?.id === cloudUserId && generation === accountGeneration.current
+    const rememberVersion = (time: number) => {
+      if (generation !== accountGeneration.current || cloudUserRef.current?.id !== cloudUserId) return
+      syncedVersion.current = time
+      setStored(SYNCED_VERSION_KEY + cloudUserId, String(time))
+    }
     const choice = choiceRef.current
     choiceRef.current = null
     const reconcile = async () => {
@@ -1638,8 +1654,7 @@ function App() {
           if (!unchanged()) continue
           const remoteTime = remote ? parseCloudTimestamp(remote.updatedAt) : null
           if (remote && remoteTime === null) throw new Error('Account date is invalid. No changes were made.')
-          const knownUser = workoutOwner() === cloudUserId ||
-            (workoutOwner() === undefined && getStored(SYNCED_ACCOUNT_KEY) === cloudUserId)
+          const knownUser = workoutBelongsTo(cloudUserId)
           const localMeaningful = hasMeaningfulLocalData(base, buildInitialData())
           const repair = repairVersion.current
           const repairing = remote && repair?.user === cloudUserId && repair.original.updatedAt === remote.updatedAt &&
@@ -1655,10 +1670,14 @@ function App() {
             canonicalRecoveryJson(choice.conflict.remote.data) === canonicalRecoveryJson(remote.data) ? choice.keep : undefined
           const direction = chooseSyncDirection(remoteTime, localUpdatedAt)
           const openWorkout = Object.keys(base.currentSessionByWorkout).length > 0
-          const same = incoming && sameWorkouts(base, incoming)
+          // Migration folds entry values into snapshots. Comparing a raw local snapshot
+          // with a migrated remote one made our own upload look like a different workout.
+          const same = incoming && sameWorkouts(normalizeData(base), incoming)
+          const unseenOpenWorkout = incoming && remoteTime !== syncedVersion.current &&
+            Object.keys(incoming.currentSessionByWorkout).length > 0
           if (!repairing && remote && remoteTime !== null && !keep && !same &&
               ((!knownUser && localMeaningful) || (direction === 'none' && (knownUser || localMeaningful)) ||
-                (direction === 'pull' && openWorkout) || choice)) {
+                (direction === 'pull' && openWorkout) || (direction === 'push' && unseenOpenWorkout) || choice)) {
             syncReadyRef.current = false
             setSyncConflict({ remote, remoteUpdatedAt: remoteTime, local: base, localUpdatedAt, userId: cloudUserId })
             setSyncStatus('conflict')
@@ -1668,8 +1687,12 @@ function App() {
           setSyncConflict(null)
           const pull = !repairing && incoming && (keep === 'account' || (!keep &&
             ((!knownUser && !localMeaningful) || direction === 'pull')))
-          let version = remote?.updatedAt ?? null
+          const version = remote?.updatedAt ?? null
           if (pull && remoteTime !== null) {
+            if (!same && exceedsBackupLimit(incoming)) {
+              syncReadyRef.current = false
+              throw new Error('Account data exceeds 10 MB after conversion. Device data was not changed.')
+            }
             if (!same && localMeaningful && !await preserveCloudReplacement(base)) {
               throw new Error('Recovery copy could not be saved. Device data was not changed.')
             }
@@ -1696,7 +1719,8 @@ function App() {
               setScreenStack([])
             }
           } else if (repairing || keep === 'device' || direction === 'push') {
-            if (incoming && !same && !repairing && syncedVersion.current !== version && !await preserveCloudReplacement(incoming, true)) {
+            if (incoming && !same && !repairing && (keep === 'device' || syncedVersion.current !== remoteTime) &&
+                !await preserveCloudReplacement(incoming, true)) {
               throw new Error('Recovery copy could not be saved. Account data was not changed.')
             }
             if (!unchanged()) continue
@@ -1708,16 +1732,22 @@ function App() {
               if (error instanceof CloudWriteConflictError) continue
               throw error
             }
+            // An edit may have landed during our PATCH. Its predecessor is still our
+            // own confirmed write, even if another reconciliation is now due.
+            rememberVersion(pushedAt)
             if (!unchanged()) continue
-            version = new Date(pushedAt).toISOString()
-            if (pushedAt !== localUpdatedAt || (workoutOwner() !== undefined && workoutOwner() !== cloudUserId)) {
+            // Legacy storage has no owner field. A verified cloud save should
+            // not require another device transaction just to stamp that field.
+            if (pushedAt !== localUpdatedAt || (workoutOwner() !== undefined && !knownUser)) {
               if (!await commitReplacement(base, pushedAt, unchanged)) throw new Error('Retry sync to save the new date on this phone.')
             }
+          } else if (same && remoteTime !== null && workoutOwner() !== undefined && !knownUser) {
+            if (!await commitReplacement(base, remoteTime, unchanged)) throw new Error('Retry sync to confirm this account.')
           }
           if (!active()) return
           repairVersion.current = null
           setAccountRepair(null)
-          syncedVersion.current = version
+          rememberVersion(localUpdatedAtRef.current)
           setStored(SYNCED_ACCOUNT_KEY, cloudUserId)
           syncReadyRef.current = true
           setSyncStatus('synced')
@@ -1963,9 +1993,23 @@ function App() {
     const header = root?.querySelector<HTMLElement>('.ws-header')
     const dock = root?.querySelector<HTMLElement>('.ws-dock')
     if (!root || !header) return
+    let dockHeight = dock?.offsetHeight ?? 0
     const measure = () => {
+      const previous = dockHeight
+      dockHeight = dock?.offsetHeight ?? 0
       root.style.setProperty('--header-height', header.offsetHeight + 'px')
-      root.style.setProperty('--dock-height', (dock?.offsetHeight ?? 0) + 'px')
+      root.style.setProperty('--dock-height', dockHeight + 'px')
+      // Permission replies can enlarge the timer after auto-advance has finished.
+      // Do not pull a user back to an exercise they scrolled away from.
+      if (!dock || dockHeight <= previous) return
+      const row = root.querySelector<HTMLElement>('.ws-item.open')
+      if (!row) return
+      const bounds = row.getBoundingClientRect()
+      const headerBottom = header.getBoundingClientRect().bottom
+      const dockTop = dock.getBoundingClientRect().top
+      if (bounds.top >= headerBottom && bounds.top < dockTop && bounds.bottom > dockTop) {
+        window.scrollBy({ top: Math.min(bounds.bottom - dockTop + 8, bounds.top - headerBottom), behavior: 'instant' })
+      }
     }
     measure()
     const observer = new ResizeObserver(measure)
@@ -1987,12 +2031,15 @@ function App() {
     // Saving a tall editor remounts the shorter workout row, even when its id is unchanged.
     const target = editMode ? `edit:${expanded}` : expanded
     expandedRef.current = target
-    if (expanded && (screen.readOnly || previous !== null) && previous !== target) {
+    const leavingEditor = !editMode && previous?.startsWith('edit:')
+    if ((expanded || leavingEditor) && (screen.readOnly || previous !== null) && previous !== target) {
       // Wait for the expand/collapse height animation to settle, then scroll only if the item isn't
       // already on screen (block:'nearest'). 'center' moved the view on every tap — even when the
       // item was visible — and fought the growing card, which read as jitter on a near-fitting list.
       const id = window.setTimeout(() => {
-        const row = document.getElementById(`exercise-${expanded}`)
+        // Linking, hiding or collapsing the selected exercise can leave its saved id
+        // missing from the list. Follow the visible fallback chosen by renderSession.
+        const row = sessionScreen.current?.querySelector<HTMLElement>('.ws-item.open')
         if (row?.querySelector<HTMLInputElement>('.ex-name')?.value === '') return
         row?.scrollIntoView({
           behavior: previous === null ? 'instant' : scrollBehavior(), block: 'nearest',
@@ -2636,7 +2683,8 @@ function App() {
 
   const renderMain = () => {
     const resumable = sortedSessions.find((session) => currentSessionIdsRef.has(session.id) && !isSessionClosed(session))
-    const latestProgramSession = sortedSessions.find((session) => session.programId === activeProgram.id)
+    const now = Date.now()
+    const latestProgramSession = sortedSessions.find((session) => session.programId === activeProgram.id && session.createdAt <= now)
     const lastWorkoutIndex = activeProgramWorkouts.findIndex((workout) => workout.id === latestProgramSession?.workoutId)
     const suggestedWorkout = activeProgramWorkouts[(lastWorkoutIndex + 1) % activeProgramWorkouts.length] ?? activeProgramWorkouts[0]
     const suggestedId = suggestedWorkout.id
@@ -3035,6 +3083,7 @@ function App() {
       const { error } = await supabase.auth.signOut({ scope: 'local' })
       if (error) throw error
       removeStored(SYNCED_ACCOUNT_KEY)
+      if (prior) removeStored(SYNCED_VERSION_KEY + prior.id)
       if (prior) removeStored(LAST_SYNCED_KEY + ':' + prior.id)
       setLastSyncedAt(null)
       manualSyncPendingRef.current = false
@@ -3306,6 +3355,15 @@ function App() {
   }
 
   const restoreRecoveryCopy = (copy: RecoverySnapshot) => {
+    if (!isValidBackup(copy.data)) {
+      setRecoveryError('This recovery copy is damaged. Nothing was restored.')
+      return
+    }
+    const restored = normalizeData(copy.data)
+    if (exceedsBackupLimit(restored)) {
+      setRecoveryError('This copy is too large after conversion. Nothing was restored.')
+      return
+    }
     setRecoveryDialog(null)
     setConfirmDialog({
       title: 'Restore this copy?',
@@ -3318,7 +3376,7 @@ function App() {
           setRecoveryDialog({ mode: 'details', id: copy.id })
           return false
         }
-        if (!await commitReplacement(normalizeData(copy.data), undefined, undefined, true)) return false
+        if (!await commitReplacement(restored, undefined, undefined, true)) return false
         stopRestTimer()
         setRecoveryMessage('Recovery copy restored.')
         setConfirmDialog(null)
@@ -3350,8 +3408,11 @@ function App() {
     })
   }
 
-  const nearBackupLimit = useMemo(() => screen.name === 'settings' &&
-    backupByteLength(JSON.stringify(committed)) >= MAX_BACKUP_BYTES * 0.9, [committed, screen.name])
+  const backupSize = useMemo(() => screen.name === 'settings'
+    ? backupByteLength(JSON.stringify(committed)) : 0, [committed, screen.name])
+  const pendingParts = backupParts?.source === committed ? backupParts : null
+  const sizeHint = backupSize > MAX_BACKUP_BYTES ? 'Over 10 MB. Save all parts. Each restores separately.'
+    : backupSize >= MAX_BACKUP_BYTES * 0.9 ? 'Almost 10 MB. Save a copy now.' : 'Programs and workout history'
   const renderSettings = () => (
     <Page title="Settings" onBack={() => goBack({ name: 'main' })}>
       <div className="set-list">
@@ -3371,13 +3432,13 @@ function App() {
           onClick={() => void exportData()}
         >
           <span className="set-main">
-            <strong>Save backup file</strong>
+            <strong>{pendingParts ? `Save part ${pendingParts.index + 1} of ${pendingParts.files.length}` : 'Save backup file'}</strong>
             <small className={backupMessage?.target === 'export' && backupMessage.error ? 'set-note-error' : undefined} role="status">
               {backupBusy === 'export'
                 ? 'Saving…'
                 : backupMessage?.target === 'export'
                   ? backupMessage.text
-                  : nearBackupLimit ? 'Almost 10 MB. Save a copy now.' : 'Programs and workout history'}
+                  : sizeHint}
             </small>
           </span>
           <Icon name="download" />
@@ -3691,7 +3752,7 @@ function App() {
         <div className="ws-item-body" aria-hidden={!isExpanded} inert={!isExpanded}>
           <div className="ws-item-body-inner">
             <div className="ws-item-body-content">
-              <div className="ws-facts">
+              <div className={displaySetup.length > 18 ? 'ws-facts long-setup' : 'ws-facts'}>
                 <div className="ws-fact">
                   <span>Setup</span>
                   <strong>{formatSetup(displaySetup)}</strong>
@@ -3961,9 +4022,6 @@ function App() {
     const session = createSession(workoutId, data, sessionId)
     setData((current) => ({
       ...current,
-      templates: current.templates.map(t => t.id !== workoutId ? t : { ...t, groups: t.groups.map(g => ({
-        ...g, variants: g.variants.map(({ plannedWeight: _planned, ...variant }) => variant),
-      })) }),
       sessions: [session, ...current.sessions],
       currentSessionByWorkout: {
         ...current.currentSessionByWorkout,
@@ -4412,10 +4470,23 @@ function App() {
 
     if (!previewSession) return
     setData(current => {
+      const logged = getEntry(previewSession, groupId, variantId).result
+      // Only a recorded attempt on this variant spends its planned weight.
+      const templates = logged ? current.templates.map(template => {
+        if (template.id !== previewSession.workoutId) return template
+        const group = template.groups.find(g => g.id === groupId)
+        if (!group?.variants.some(v => v.id === variantId && v.plannedWeight !== undefined)) return template
+        const variants = group.variants.map(v => {
+          if (v.id !== variantId) return v
+          const { plannedWeight: _planned, ...variant } = v
+          return variant
+        })
+        return { ...template, groups: template.groups.map(g => g === group ? { ...g, variants } : g) }
+      }) : current.templates
       const updated = transitionSession({
-        ...current, sessions: current.sessions.map(session => session.id === sessionId ? previewSession : session),
+        ...current, templates, sessions: current.sessions.map(session => session.id === sessionId ? previewSession : session),
       }, sessionId, completionAt)
-      const next = getEntry(previewSession, groupId, variantId).result ? getNextPendingGroupId(previewSession, groupId) ?? groupId : groupId
+      const next = logged ? getNextPendingGroupId(previewSession, groupId) ?? groupId : groupId
       return { ...updated, expandedBySession: { ...current.expandedBySession, [sessionId]: next } }
     })
     if (completedNow) {
@@ -4598,21 +4669,37 @@ function App() {
     setBackupMessage(null)
     if (recoveryDialog) setRecoveryError('')
     try {
-      const contents = JSON.stringify(sourceData)
-      if (backupByteLength(contents) > MAX_BACKUP_BYTES) {
-        void haptics.reject()
-        setBackupMessage({ target: 'export', text: 'Backup is too large to save.', error: true })
-        if (recoveryDialog) setRecoveryError('Backup is too large to save.')
-        return
+      let parts = pendingParts?.source === sourceData ? pendingParts : null
+      let contents = parts ? parts.files[parts.index] : JSON.stringify(sourceData)
+      let filename = backupFilename()
+      if (!parts && backupByteLength(contents) > MAX_BACKUP_BYTES) {
+        if (sourceData !== committed || !isValidBackup(committed)) throw new BackupExportError('Backup is too large to save.')
+        const files = splitBackupFiles(committed)
+        for (const file of files) {
+          const part = JSON.parse(file)
+          if (!isValidBackup(part) || exceedsBackupLimit(normalizeData(part))) {
+            throw new BackupExportError('Could not verify the backup parts. Your data is unchanged.')
+          }
+        }
+        parts = { source: committed, files, index: 0, filename }
+        setBackupParts(parts)
       }
-      const result = await saveBackupFile(contents, backupFilename())
+      if (parts) {
+        contents = parts.files[parts.index]
+        filename = parts.filename.replace('.json', `-part-${parts.index + 1}-of-${parts.files.length}.json`)
+      }
+      const result = await saveBackupFile(contents, filename)
       if (result.cancelled) return
       if (!result.saved) throw new Error('Backup was not saved')
       void haptics.confirm()
+      if (parts) {
+        const index = parts.index + 1
+        setBackupParts(index < parts.files.length ? { ...parts, index } : null)
+      }
       const text = result.delivery === 'download'
         ? 'Backup download started.' : result.delivery === 'share' ? 'Backup shared.'
           : result.bytes !== undefined ? 'Backup saved and verified.' : 'Backup saved.'
-      setBackupMessage({ target: 'export', text })
+      setBackupMessage({ target: 'export', text: parts ? `Part ${parts.index + 1} of ${parts.files.length}. ${text}` : text })
       if (recoveryDialog) setRecoveryMessage(text)
     } catch (error) {
       void haptics.reject()
@@ -4632,13 +4719,24 @@ function App() {
     }
     try {
       const parsed: unknown = JSON.parse(normalizeBackupContents(contents))
-      if (!isValidBackup(parsed)) {
+      if (!isRecord(parsed) || !Array.isArray(parsed.sessions) || !isValidBackup(parsed)) {
         throw new Error('Invalid Fitness Hub backup')
+      }
+      const imported = normalizeData(parsed)
+      if (!isValidBackup(imported) || imported.sessions.length !== parsed.sessions.length) {
+        throw new Error('Invalid Fitness Hub backup')
+      }
+      if (exceedsBackupLimit(imported)) {
+        void haptics.reject()
+        setBackupMessage({ target: 'import', text: 'Backup is too large after conversion. Nothing was imported.', error: true })
+        return
       }
 
       setConfirmDialog({
         title: 'Import this backup?',
-        message: 'This replaces your workouts and history. A protected copy is saved first.',
+        message: parsed.partialHistory === true
+          ? 'This file contains only part of your history. Importing replaces all workouts. Parts do not merge. A protected copy is saved first.'
+          : 'This replaces your workouts and history. A protected copy is saved first.',
         confirmLabel: 'Import',
         warning: true,
         onConfirm: async () => {
@@ -4649,7 +4747,7 @@ function App() {
               : current)
             return false
           }
-          if (!await commitReplacement(normalizeData(parsed), undefined, undefined, true)) return false
+          if (!await commitReplacement(imported, undefined, undefined, true)) return false
           stopRestTimer()
           setBackupMessage({ target: 'import', text: 'Backup imported.' })
           setConfirmDialog(null)
@@ -4660,6 +4758,10 @@ function App() {
       setBackupMessage({ target: 'import', text: 'This is not a valid Fitness Hub backup.', error: true })
     }
   }
+
+  useEffect(() => {
+    if (backupParts && (screen.name !== 'settings' || backupParts.source !== committed)) setBackupParts(null)
+  }, [screen.name, backupParts, committed])
 
   useEffect(() => {
     if (screen.name === 'settings' || backupBusy !== 'import') return
@@ -5564,6 +5666,15 @@ function EmptyState({ text }: { text: string }) {
   return <p className="empty-state">{text}</p>
 }
 
+function exceedsBackupLimit(data: AppData) {
+  return backupByteLength(JSON.stringify(data)) > MAX_BACKUP_BYTES
+}
+
+function workoutBelongsTo(accountId: string) {
+  const owner = workoutOwner()
+  return owner === undefined ? getStored(SYNCED_ACCOUNT_KEY) === accountId : owner === accountId
+}
+
 function sameWorkouts(a: AppData, b: AppData) {
   const relevant = ({ scrollBySession: _scroll, expandedBySession: _expanded, ...workouts }: AppData) => canonicalRecoveryJson(workouts)
   return relevant(a) === relevant(b)
@@ -5605,8 +5716,8 @@ function transitionSession(data: AppData, id: string, now = Date.now()): AppData
   }
 }
 
-function nextWeightFor(data: AppData, workoutId: WorkoutId, variant: ExerciseVariant) {
-  return variant.plannedWeight ?? getLatestWeight(data, workoutId, variant.id) ?? variant.weight
+function nextWeightFor(data: AppData, workoutId: WorkoutId, variant: ExerciseVariant, before = Date.now()) {
+  return variant.plannedWeight ?? getLatestWeight(data, workoutId, variant.id, before) ?? variant.weight
 }
 
 function buildInitialData(): AppData {
@@ -5639,12 +5750,12 @@ function buildInitialData(): AppData {
 }
 
 function loadData(): AppData {
-  const saved = getWorkoutDataRaw()
-  if (saved === null) return buildInitialData()
   try {
-    const value = JSON.parse(saved)
+    const value = readWorkoutData()
+    if (value === null) return buildInitialData()
     const result = normalizeData(value)
-    if (!isValidBackup(value) || !isValidBackup(result) || value.sessions.length !== result.sessions.length) flagDamagedWorkout()
+    if (!isRecord(value) || !Array.isArray(value.sessions) || !isValidBackup(value) ||
+        !isValidBackup(result) || value.sessions.length !== result.sessions.length) flagDamagedWorkout()
     return result
   } catch {
     flagDamagedWorkout()
@@ -5772,6 +5883,7 @@ function normalizeTemplates(value: unknown, defaultRest: number): WorkoutTemplat
 
 function createSession(workoutId: WorkoutId, data: AppData, sessionId: string): WorkoutSession {
   const workout = getWorkout(workoutId)
+  const createdAt = Date.now()
   const program = programForWorkout(data.programs, workoutId) ?? data.programs[0]
   const groupEntries: Record<string, SessionGroup> = {}
 
@@ -5780,7 +5892,7 @@ function createSession(workoutId: WorkoutId, data: AppData, sessionId: string): 
     const entries: Record<string, SessionExercise> = {}
 
     group.variants.forEach((variant) => {
-      entries[variant.id] = createSessionEntry(data, workoutId, variant)
+      entries[variant.id] = createSessionEntry(data, workoutId, variant, createdAt)
     })
 
     groupEntries[group.id] = {
@@ -5795,15 +5907,15 @@ function createSession(workoutId: WorkoutId, data: AppData, sessionId: string): 
     programId: program.id,
     programName: program.name,
     workoutName: workout.name,
-    workoutSnapshot: cloneWorkoutData(workout),
-    createdAt: Date.now(),
+    workoutSnapshot: snapshotWorkoutForSession(workout, { workoutId, groupEntries }),
+    createdAt,
     groupEntries,
   }
 }
 
-function createSessionEntry(data: AppData, workoutId: WorkoutId, variant: ExerciseVariant): SessionExercise {
+function createSessionEntry(data: AppData, workoutId: WorkoutId, variant: ExerciseVariant, before?: number): SessionExercise {
   return {
-    weight: nextWeightFor(data, workoutId, variant),
+    weight: nextWeightFor(data, workoutId, variant, before),
     setup: variant.setup,
     sets: variant.sets,
     reps: variant.reps,
@@ -5872,7 +5984,7 @@ function ensureSessionGroup(session: WorkoutSession, group: ExerciseGroup, data:
 
   const entries: Record<string, SessionExercise> = {}
   group.variants.forEach((variant) => {
-    entries[variant.id] = createSessionEntry(data, session.workoutId, variant)
+    entries[variant.id] = createSessionEntry(data, session.workoutId, variant, session.createdAt)
   })
 
   return {
@@ -5939,8 +6051,9 @@ function historyFor(data: AppData, workoutId: string) {
   return index.get(workoutId) ?? []
 }
 
-function getLatestWeight(data: AppData, workoutId: WorkoutId, variantId: string) {
+function getLatestWeight(data: AppData, workoutId: WorkoutId, variantId: string, before: number) {
   for (const session of historyFor(data, workoutId)) {
+    if (session.createdAt >= before) continue
     for (const group of Object.values(session.groupEntries)) {
       if (group.entries[variantId]?.result) return group.entries[variantId].weight
     }
@@ -6086,14 +6199,9 @@ function getNextPendingGroupId(session: WorkoutSession, currentGroupId: string) 
   // Advance only through the slots actually shown on the workout screen (visible members of linked
   // pairs, no hidden exercises), in display order.
   const slots = displayedGroups(getSessionWorkout(session).groups)
-  return nextPendingId(slots.map(({ group }) => group.id), currentGroupId, (groupId) => {
-    const group = slots.find(({ group: candidate }) => candidate.id === groupId)?.group
-    if (!group) {
-      return true
-    }
-    const groupEntry = session.groupEntries[group.id]
-    return Boolean(groupEntry?.entries[group.activeVariantId]?.result)
-  })
+  const pending = slots.filter(({ group }) => !session.groupEntries[group.id]?.entries[group.activeVariantId]?.result)
+  const ids = new Set(pending.map(({ group }) => group.id))
+  return nextPendingId(slots.map(({ group }) => group.id), currentGroupId, id => !ids.has(id)) ?? pending[0]?.group.id
 }
 
 function guidanceClass(previous: PreviousResult) {

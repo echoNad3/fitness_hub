@@ -44,11 +44,15 @@ function complete(transaction: IDBTransaction) {
   })
 }
 
-export async function initializeWorkoutStorage() {
+function loadLegacyWorkout() {
   raw = getStored(LEGACY_KEY)
-  timestamp = Number(getStored(TIMESTAMP_KEY)) || 0
+  // An orphaned timestamp must never make a starter workout newer than a real account.
+  timestamp = raw === null ? 0 : Math.max(0, Number(getStored(TIMESTAMP_KEY)) || 0)
+}
+
+export async function initializeWorkoutStorage() {
   legacyOnly = typeof indexedDB === 'undefined'
-  if (legacyOnly) return
+  if (legacyOnly) return loadLegacyWorkout()
   try {
     database = await new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open(DATABASE, 1)
@@ -74,10 +78,14 @@ export async function initializeWorkoutStorage() {
     owner = snapshot?.owner
     const oldRaw = typeof legacy.result === 'string' ? legacy.result : null
     const savedTimestamp = oldRaw !== null ? Number(legacyTimestamp.result) || 0 : snapshot?.updatedAt ?? 0
-    const localTimestamp = Math.max(0, Number(getStored(TIMESTAMP_KEY)) || 0)
+    // Another tab can still write the old format while IndexedDB opens. Read the
+    // bytes and timestamp together only after the asynchronous database read.
+    loadLegacyWorkout()
+    const localRaw = raw
+    const localTimestamp = timestamp
     timestamp = savedTimestamp
     sessions = new Map((savedSessions.result as Data['sessions']).map(session => [session.id, session]))
-    if (raw !== null && localTimestamp >= savedTimestamp) {
+    if (localRaw !== null && localTimestamp >= savedTimestamp) {
       timestamp = localTimestamp
       owner = undefined
       // First checkpoint the original bytes. App then normalizes them into individual records.
@@ -87,7 +95,7 @@ export async function initializeWorkoutStorage() {
       const observed = checkpoint.get('snapshot')
       observed.onsuccess = () => {
         if ((observed.result?.revision ?? 0) !== revision) { stale = true; migration.abort(); return }
-        checkpoint.put(raw, 'legacy')
+        checkpoint.put(localRaw, 'legacy')
         checkpoint.put(localTimestamp, 'legacyTimestamp')
       }
 
@@ -104,10 +112,16 @@ export async function initializeWorkoutStorage() {
       // A newly created/cleared database must pull the account even if old sync metadata remains.
       setStored(TIMESTAMP_KEY, '0')
     }
-    if (raw === null || raw === getStored(LEGACY_KEY)) removeStored(LEGACY_KEY)
+    // Drop an older legacy value as well. If it inherits the checkpoint's newer
+    // timestamp, it can replace that checkpoint on the very next launch.
+    if (localRaw !== null) {
+      if (getStored(LEGACY_KEY) !== localRaw) { stale = true; return }
+      removeStored(LEGACY_KEY)
+    }
   } catch {
     database?.close()
     database = null
+    loadLegacyWorkout()
     // No account upload may use an empty placeholder when existing device data was unreadable.
     loadedSafely = !stale && raw !== null && timestamp > 0
   }
@@ -128,6 +142,16 @@ export function getWorkoutDataRaw() {
   return current ? JSON.stringify(current) : raw
 }
 
+// IndexedDB already gave us a structured clone. Treat it as immutable, just like
+// the committed session objects used by the incremental writer.
+export function readWorkoutData(): unknown {
+  if (current || raw === null) return current
+  const parsed: unknown = JSON.parse(raw)
+  // null means no stored bytes to loadData(). A saved JSON null is damaged data.
+  if (parsed === null) throw new Error('Stored workout data is invalid.')
+  return parsed
+}
+
 export function workoutDataLoadedSafely() { return loadedSafely }
 export function waitForWorkoutWrites() { return writeQueue }
 
@@ -140,7 +164,9 @@ export function persistWorkoutData(value: unknown, updatedAt: number, account = 
     if (firstSave) {
       firstSave = false
       if (current && !repair && updatedAt === timestamp && account === owner && JSON.stringify({ ...current, sessions: undefined }) === JSON.stringify({ ...data, sessions: undefined }) &&
-          JSON.stringify(current.sessions) === JSON.stringify(data.sessions)) {
+          current.sessions.length === data.sessions.length &&
+          current.sessions.every((session, index) => session === data.sessions[index] ||
+            JSON.stringify(session) === JSON.stringify(data.sessions[index]))) {
         current = data
         sessions = new Map(data.sessions.map(session => [session.id, session]))
         return true

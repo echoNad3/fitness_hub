@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 
 const userId = '11111111-1111-4111-8111-111111111111'
@@ -287,6 +287,88 @@ test('years of workout history exceed the old quota and small edits do not rewri
   expect(await page.evaluate(async () => (window as typeof window & { __sessionPuts: string[] }).__sessionPuts)).toEqual([])
   await page.reload()
   await expect(page.getByRole('button', { name: `History ${expected.count} workouts` })).toBeVisible()
+})
+
+async function savedRestSeconds(page: Page) {
+  await expect(page.getByRole('button', { name: /Start workout/ })).toBeVisible()
+  return page.evaluate(async () => {
+    const store = await import('/src/workoutStorage.ts')
+    await store.waitForWorkoutWrites()
+    return JSON.parse(store.getWorkoutDataRaw()!).restSeconds
+  })
+}
+
+test('a legacy save arriving while IndexedDB opens survives migration and reload', async ({ page }) => {
+  await page.route('**/android-release.json*', route => route.fulfill({ json: { build: 77, publishedAt: 1_700_000_000_000 } }))
+  await page.addInitScript(() => {
+    const open = IDBFactory.prototype.open
+    IDBFactory.prototype.open = function (...args: Parameters<IDBFactory['open']>) {
+      if (args[0] === 'fitness-hub-workouts' && !sessionStorage.getItem('saved')) {
+        localStorage.setItem('fitness-hub-v1', JSON.stringify({ sessions: [], restSeconds: 127 }))
+        localStorage.setItem('fitness-hub-v1-updated-at', String(Date.now()))
+        sessionStorage.setItem('saved', 'yes')
+      }
+      return open.apply(this, args)
+    }
+  })
+  await page.goto('/')
+  expect(await savedRestSeconds(page)).toBe(127)
+  expect(await page.evaluate(() => localStorage.getItem('fitness-hub-v1'))).toBeNull()
+  await page.reload()
+  expect(await savedRestSeconds(page)).toBe(127)
+})
+
+test('a stale legacy save cannot inherit the timestamp of a newer checkpoint', async ({ page }) => {
+  await page.route('**/android-release.json*', route => route.fulfill({ json: { build: 77, publishedAt: 1_700_000_000_000 } }))
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: /Start workout/ })).toBeVisible()
+  await page.evaluate(async () => {
+    await (await import('/src/workoutStorage.ts')).waitForWorkoutWrites()
+    // Simulate closing the app just after the migration checkpoint was committed.
+    const request = indexedDB.open('fitness-hub-workouts')
+    await new Promise<void>((resolve, reject) => {
+      request.onerror = () => reject(request.error)
+      request.onsuccess = () => {
+        const tx = request.result.transaction('state', 'readwrite')
+        tx.objectStore('state').put(JSON.stringify({ sessions: [], restSeconds: 137 }), 'legacy')
+        tx.objectStore('state').put(2000, 'legacyTimestamp')
+        tx.oncomplete = () => { request.result.close(); resolve() }
+        tx.onabort = () => reject(tx.error)
+      }
+    })
+    localStorage.setItem('fitness-hub-v1', JSON.stringify({ sessions: [], restSeconds: 111 }))
+    localStorage.setItem('fitness-hub-v1-updated-at', '1000')
+  })
+  await page.reload()
+  expect(await savedRestSeconds(page)).toBe(137)
+  await page.reload()
+  expect(await savedRestSeconds(page)).toBe(137)
+})
+
+test('a damaged legacy null is preserved and cannot upload starter data', async ({ page }) => {
+  await page.route('**/android-release.json*', route => route.fulfill({ json: { build: 77, publishedAt: 1_700_000_000_000 } }))
+  const uploads: string[] = []
+  await page.route('https://jrsowjbxenkrmzzknnab.supabase.co/**', route => {
+    if (route.request().method() !== 'GET') uploads.push(route.request().method())
+    return route.fulfill({ json: [] })
+  })
+  await page.addInitScript(id => {
+    if (sessionStorage.getItem('seeded')) return
+    localStorage.setItem('fitness-hub-v1', 'null')
+    localStorage.setItem('fitness-hub-v1-updated-at', String(Date.now()))
+    localStorage.setItem('fitness-hub-v1-synced-account', id)
+    localStorage.setItem('sb-jrsowjbxenkrmzzknnab-auth-token', JSON.stringify({
+      access_token: 'test-token', refresh_token: 'test-refresh', token_type: 'bearer',
+      expires_at: Math.floor(Date.now() / 1000) + 3600, user: { id, email: 'test@example.com' },
+    }))
+    sessionStorage.setItem('seeded', 'yes')
+  }, userId)
+  await page.goto('/')
+  await expect(page.getByRole('alert')).toContainText('Sync is paused')
+  await page.reload()
+  await expect(page.getByRole('alert')).toContainText('Sync is paused')
+  expect(await page.evaluate(async () => (await import('/src/workoutStorage.ts')).getWorkoutDataRaw())).toBe('null')
+  expect(uploads).toEqual([])
 })
 
 test('missing device data cannot overwrite an account using a stale sync timestamp', async ({ page }) => {

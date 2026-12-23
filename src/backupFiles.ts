@@ -33,6 +33,39 @@ export function normalizeBackupContents(contents: string): string {
   return contents.charCodeAt(0) === 0xfeff ? contents.slice(1) : contents
 }
 
+type WorkoutArchive = {
+  sessions: { id: string }[]
+  currentSessionByWorkout: Partial<Record<string, string>>
+  expandedBySession: Record<string, string>
+  scrollBySession: Record<string, number>
+}
+
+// An existing device history can outgrow the file limit through ordinary logging.
+// Each part is a standalone backup with the full program and intact, ordered sessions.
+export function splitBackupFiles(data: WorkoutArchive, limit = MAX_BACKUP_BYTES): string[] {
+  const parts: string[] = []
+  function append(sessions: WorkoutArchive['sessions']) {
+    const ids = new Set(sessions.map(session => session.id))
+    const contents = JSON.stringify({
+      ...data, sessions, partialHistory: true,
+      currentSessionByWorkout: Object.fromEntries(Object.entries(data.currentSessionByWorkout)
+        .filter(([, id]) => id !== undefined && ids.has(id))),
+      expandedBySession: Object.fromEntries(Object.entries(data.expandedBySession).filter(([id]) => ids.has(id))),
+      scrollBySession: Object.fromEntries(Object.entries(data.scrollBySession).filter(([id]) => ids.has(id))),
+    })
+    if (backupByteLength(contents) <= limit) {
+      parts.push(contents)
+      return
+    }
+    if (sessions.length < 2) throw new BackupExportError('A single workout or program exceeds the backup limit.')
+    const middle = Math.floor(sessions.length / 2)
+    append(sessions.slice(0, middle))
+    append(sessions.slice(middle))
+  }
+  append(data.sessions)
+  return parts
+}
+
 export function hasNativeBackupFiles(): boolean {
   return Capacitor.isNativePlatform() && Capacitor.isPluginAvailable('BackupFiles')
 }

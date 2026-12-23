@@ -74,6 +74,13 @@ test('session migration snapshots historically saved exercise settings', () => {
   assert.equal(migrated.programId, LEGACY_PROGRAM_ID)
   assert.equal(migrated.programName, 'Current program')
   assert.equal(migrated.workoutName, 'Workout A')
+  const [unchanged] = migrateSessionPrograms([migrated], [], programs)
+  assert.equal(unchanged, migrated)
+  const changed = structuredClone(migrated)
+  changed.groupEntries['press-group'].entries.press.weight = 26
+  const [updated] = migrateSessionPrograms([changed], [], programs)
+  assert.equal(updated.workoutSnapshot.groups[0].variants[0].weight, 26)
+  assert.equal(changed.workoutSnapshot.groups[0].variants[0].weight, 24)
   assert.deepEqual(
     { weight: variant.weight, setup: variant.setup, sets: variant.sets, reps: variant.reps, perHand: variant.perHand },
     { weight: 24, setup: 'Seat 5', sets: 4, reps: 8, perHand: false },

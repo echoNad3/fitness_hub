@@ -1,4 +1,5 @@
 import { expect, type Page } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
 import { test } from './phone'
 
 const account = '11111111-1111-4111-8111-111111111111'
@@ -426,4 +427,276 @@ test('adding a workout is a draft and removing a named day preserves old attempt
   await button(page, /Progress Stats/).click()
   await button(page, /Incline Dumbbell Press/).click()
   await expect(page.locator('.progress-latest-attempt')).toContainText('32 kg per hand · Failed')
+})
+
+async function syncedAccount(page: Page) {
+  const record = { data: await read(page), updated_at: new Date(Date.now() - 60_000).toISOString() }
+  const requests = { reads: 0, writes: 0, offline: false }
+  await page.route(api, route => {
+    if (requests.offline) return route.abort('internetdisconnected')
+    const request = route.request()
+    if (!request.url().includes('/app_state')) return route.fulfill({ json: [] })
+    if (request.method() === 'GET') {
+      requests.reads++
+      return route.fulfill({ json: record })
+    }
+    expect(request.method()).toBe('PATCH')
+    const body = request.postDataJSON()
+    expect(new URL(request.url()).searchParams.getAll('updated_at')).toContain('eq.' + record.updated_at)
+    record.updated_at = body.updated_at.replace('Z', '+00:00')
+    record.data = body.data
+    requests.writes++
+    return route.fulfill({ json: { updated_at: record.updated_at } })
+  })
+  await connectAccount(page, false)
+  await expect(page.locator('.sync-status.synced').first()).toBeVisible()
+  return { record, requests }
+}
+
+test('checking an uploaded changed weight never asks to choose between identical copies', async ({ page }) => {
+  const { record, requests } = await syncedAccount(page)
+  await start(page)
+  await page.locator('.ws-item.open .ws-stepbtn').last().click()
+  const weight = await page.locator('.ws-item.open .ws-weight strong').innerText()
+  expect(weight).not.toBe('32 kg')
+  const id = 'incline-db-chest-press'
+  await expect.poll(() => record.data.sessions[0]?.groupEntries[id].entries[id].weight).toBe(parseFloat(weight))
+  const previous = { ...requests }
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expect.poll(() => requests.reads).toBeGreaterThan(previous.reads)
+  await button(page, 'Back').click({ timeout: 2500 })
+  await expect(page.locator('.sync-status.synced').first()).toBeVisible()
+  await expect(page.getByText('Choose data')).toHaveCount(0)
+  await button(page, /Resume workout/).click()
+  await expect(page.locator('.ws-item.open .ws-weight strong')).toHaveText(weight)
+  expect(requests.writes).toBe(previous.writes)
+  // A real, equal-timestamp difference must still prompt.
+  record.data.sessions[0].groupEntries[id].entries[id].weight = 51
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expect(button(page, /Use account data/)).toBeVisible()
+  expect(requests.writes).toBe(previous.writes)
+})
+
+test('a confirmed open workout can be edited offline and finished after a restart', async ({ page }) => {
+  const { record, requests } = await syncedAccount(page)
+  await start(page)
+  await expect.poll(() => requests.writes).toBeGreaterThan(0)
+  await button(page, 'Back').click()
+  await expect(page.locator('.sync-status.synced').first()).toBeVisible()
+  await button(page, /Resume workout/).click()
+  requests.offline = true
+  await button(page, 'Failed').click()
+  const saved = await read(page)
+  await page.reload()
+  await button(page, /Resume workout/).click()
+  await expect(page.locator('.ws-item-head').first()).toContainText('Failed')
+  await page.locator('.ws-item.open .ws-stepbtn').last().click()
+  await read(page)
+  requests.offline = false
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await button(page, 'Back').click()
+  await expect(page.locator('.sync-status.synced').first()).toBeVisible()
+  await button(page, /Resume workout/).click()
+  await expect(page.locator('.ws-item-head').first()).toContainText('Failed')
+  await endEarly(page)
+  await expect.poll(() => record.data.sessions[0].finishedAt).toBeTruthy()
+  expect(record.data.sessions[0].id).toBe(saved.sessions[0].id)
+  expect(record.data.currentSessionByWorkout).toEqual({})
+  await expect(page.getByText('Choose data')).toHaveCount(0)
+})
+
+test('a later start cannot silently overwrite a different open account workout', async ({ page }) => {
+  const { record, requests } = await syncedAccount(page)
+  const id = record.data.templates[1].groups[0].id
+  record.data.currentSessionByWorkout = { 'workout-b': 'other-phone' }
+  record.data.sessions = [{
+    id: 'other-phone', workoutId: 'workout-b', createdAt: Date.now() - 5000,
+    groupEntries: { [id]: { activeVariantId: id, entries: { [id]: { weight: 32, result: 'failure' } } } },
+  }]
+  record.updated_at = new Date(Date.now() - 2000).toISOString()
+  const previous = requests.writes
+  await start(page)
+  await expect(button(page, /Use this device/)).toBeVisible()
+  expect(requests.writes).toBe(previous)
+  await button(page, /Use account data/).click()
+  await expect(button(page, /Resume workout.*Workout B/)).toBeVisible()
+  expect((await read(page)).sessions[0].id).toBe('other-phone')
+})
+
+async function seedPresses(page: Page, days: number[]) {
+  await page.evaluate(days => {
+    const id = 'incline-db-chest-press'
+    const sessions = days.map((age, n) => {
+      const createdAt = Date.now() - age * 86_400_000
+      const entry = { weight: age < 0 ? 90 : 32.25 - n, reps: 10, result: age < 0 ? 'success' : 'failure', perHand: true }
+      return {
+        id: 'press-' + n, createdAt, finishedAt: createdAt + 3_600_000, workoutId: 'workout-a',
+        groupEntries: { [id]: { activeVariantId: id, entries: { [id]: entry } } },
+      }
+    })
+    localStorage.setItem('fitness-hub-v1', JSON.stringify({ sessions }))
+    localStorage.setItem('fitness-hub-v1-updated-at', String(Date.now()))
+  }, days)
+  await page.reload()
+  await expect(button(page, /History .*workout/)).toBeVisible()
+}
+
+test('a future record cannot supply the weight for a previous failed attempt', async ({ page }) => {
+  await seedPresses(page, [1, -1])
+  await button(page, /Start workout/).click()
+  await button(page, /Workout A$/).click()
+  await expect(page.locator('.ws-item.open')).toContainText('failed. Repeat today.')
+  await expect(page.locator('.ws-item.open .ws-weight strong')).toHaveText('32.25 kg')
+  await button(page, 'Failed').click()
+  const saved = await read(page)
+  expect(saved.sessions[0].groupEntries['incline-db-chest-press'].entries['incline-db-chest-press'].weight).toBe(32.25)
+  expect(saved.sessions.find((s: { id: string }) => s.id === 'press-1').groupEntries['incline-db-chest-press'].entries['incline-db-chest-press'].weight).toBe(90)
+})
+
+test('changing measure keeps the selected eligible attempt', async ({ page }) => {
+  await seedPresses(page, [1, 21])
+  await button(page, /Progress Stats/).click()
+  await button(page, /Incline Dumbbell Press/).click()
+  await page.locator('.progress-point').first().click()
+  const row = page.locator('.progress-latest-main')
+  await expect(row).toContainText('31.25 kg')
+  await button(page, 'Estimated 1RM').click()
+  await expect(row).toContainText('Selected attempt')
+  await button(page, 'Logged weight').click()
+  await expect(row).toContainText('31.25 kg')
+})
+
+test('a skipped planned weight survives a discard until the lift is logged', async ({ page }) => {
+  await seedPresses(page, [1])
+  await button(page, /Program Workout plan/).click()
+  await button(page, /Current program 2 days Active/).click()
+  await button(page, /Workout A .* Edit/).click()
+  await page.locator('.ws-edit-open').filter({ hasText: 'Incline Dumbbell Press' }).click()
+  const kg = page.getByRole('spinbutton', { name: 'Weight (kg)' })
+  await kg.fill('35')
+  await kg.blur()
+  await button(page, 'Save').click()
+  await expect(button(page, /Workout A .* Edit/)).toBeVisible()
+  await button(page, 'Back').click()
+  await button(page, 'Back').click()
+  for (const action of ['discard', 'skip', 'log']) {
+    await button(page, /Start workout/).click()
+    await button(page, /Workout A$/).click()
+    await expect(page.locator('.ws-item.open .ws-weight strong')).toHaveText('35 kg')
+    if (action === 'discard') {
+      await button(page, 'End workout early').click()
+      await button(page, 'Discard empty workout').click()
+      await expect(button(page, /Start workout/)).toBeVisible()
+    } else {
+      if (action === 'skip') await page.locator('.ws-item-head').nth(1).click()
+      await page.locator('.ws-item.open .ws-resultbtn.failed').click()
+      await endEarly(page)
+    }
+    await page.reload()
+  }
+  await expect(button(page, /Start workout/)).toBeVisible()
+  expect((await read(page)).templates[0].groups[0].variants[0].plannedWeight).toBeUndefined()
+})
+
+test('finishing the last row returns to the first skipped lift in place', async ({ page }) => {
+  await start(page)
+  await button(page, 'Done').click()
+  await page.locator('.ws-item-head').last().click()
+  await page.locator('.ws-item.open .ws-resultbtn.failed').click()
+  await expect(page.locator('.ws-item.open .ws-name')).toHaveText('Machine Row')
+  await expect(page.locator('.ws-item-head').last()).toContainText('Failed')
+})
+
+test('two timer warnings cannot obscure the active row or push Stop outside the phone', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.assign(window, { androidBridge: {}, Capacitor: {
+      nativeCallback: () => 1,
+      PluginHeaders: [
+        { name: 'App', methods: [{ name: 'addListener', rtype: 'callback' }, { name: 'removeListener', rtype: 'promise' }, { name: 'getInfo', rtype: 'promise' }] },
+        { name: 'RestAlarm', methods: [{ name: 'schedule', rtype: 'promise' }, { name: 'cancel', rtype: 'promise' }] },
+      ],
+      nativePromise: async (_: string, method: string) => method === 'schedule'
+        ? { scheduled: true, exact: false, notification: false } : {},
+    } })
+  })
+  await page.reload()
+  await start(page)
+  await page.locator('.ws-item-head').last().click()
+  await expect(page.locator('.ws-item.open .ws-name')).toHaveText('Ab Wheel Rollout')
+  await expect(page.locator('.ws-item.open .ws-resultbtn.done')).toBeInViewport({ ratio: 1 })
+  await button(page, /Rest timer Start/).click()
+  await expect(page.locator('.ws-dock-note')).toContainText('Allow notifications')
+  await expect.poll(() => page.evaluate(() => {
+    const rect = (s: string) => document.querySelector(s)!.getBoundingClientRect()
+    return Math.min(window.visualViewport!.width - rect('.ws-dock-cancel:not(.ws-dock-extend)').right,
+      rect('.ws-dock').top - rect('.ws-item.open').bottom)
+  })).toBeGreaterThanOrEqual(0)
+  await button(page, 'Stop').click()
+  await expect(page.locator('.ws-dock-note')).toHaveCount(0)
+})
+
+test('a long setup is readable without expanding the exercise name', async ({ page }) => {
+  const data = await read(page)
+  const lift = data.templates[0].groups[0].variants[0]
+  lift.setup = 'Incline bench at 30°, top peg, handles level with upper chest'
+  lift.name = 'Incline Dumbbell Press on Adjustable Bench with a very long name'
+  await page.evaluate(data => localStorage.setItem('fitness-hub-v1', JSON.stringify(data)), data)
+  await page.reload()
+  await start(page)
+  const setup = page.locator('.ws-item.open .ws-fact strong').first()
+  await expect(setup).toHaveText(lift.setup)
+  expect(await setup.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight)).toBe(true)
+  expect(await page.locator('.ws-item.open .ws-name').evaluate(el => getComputedStyle(el).textOverflow)).toBe('ellipsis')
+})
+
+test('an import oversized after snapshot migration leaves the previous history untouched', async ({ page }) => {
+  await seedPresses(page, [1])
+  const prior = await read(page)
+  const { workoutSnapshot, ...base } = prior.sessions[0]
+  const count = Math.ceil(11 * 1024 * 1024 / JSON.stringify(workoutSnapshot).length)
+  const sessions = Array.from({ length: count }, (_, n) => ({ ...base, id: 'legacy-' + n }))
+  const buffer = Buffer.from(JSON.stringify({ sessions }))
+  expect(buffer.length).toBeLessThan(10 * 1024 * 1024)
+  await button(page, /Settings Backups/).click()
+  const picker = page.waitForEvent('filechooser')
+  await button(page, /Restore from file/).click()
+  await (await picker).setFiles({ name: 'older.json', mimeType: 'application/json', buffer })
+  await expect(page.getByText(/too large.*after/i)).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.reload()
+  await expect(button(page, /History 1 workout/)).toBeVisible()
+  expect((await read(page)).sessions).toEqual(prior.sessions)
+})
+
+test('a history already over 10 MiB can be saved intact in ordered standalone files', async ({ page }) => {
+  test.slow()
+  await seedPresses(page, [1])
+  const { workoutSnapshot, ...base } = (await read(page)).sessions[0]
+  const count = Math.ceil(11 * 1024 * 1024 / JSON.stringify(workoutSnapshot).length)
+  await page.evaluate(({ base, count }) => {
+    const sessions = Array.from({ length: count }, (_, n) => ({ ...base, id: 'legacy-' + n }))
+    localStorage.setItem('fitness-hub-v1', JSON.stringify({ sessions }))
+    localStorage.setItem('fitness-hub-v1-updated-at', String(Date.now() + 1000))
+  }, { base, count })
+  await page.reload()
+  await button(page, /Settings Backups/).click()
+  await expect(page.getByText(/Over 10 MB/)).toBeVisible()
+  const ids = []
+  for (const part of [1, 2]) {
+    const download = page.waitForEvent('download')
+    await button(page, part === 1 ? /Save backup file/ : /Save part 2 of 2/).click()
+    const file = await download
+    expect(file.suggestedFilename()).toContain(`-part-${part}-of-2.json`)
+    const buffer = await readFile(await file.path())
+    expect(buffer.length).toBeLessThanOrEqual(10 * 1024 * 1024)
+    const data = JSON.parse(buffer.toString())
+    ids.push(...data.sessions.map((session: { id: string }) => session.id))
+    expect(data.sessions[0].workoutSnapshot).toEqual(workoutSnapshot)
+    const picker = page.waitForEvent('filechooser')
+    await button(page, /Restore from file/).click()
+    await (await picker).setFiles(await file.path())
+    await expect(page.getByRole('dialog')).toContainText('Parts do not merge')
+    await button(page, 'Cancel').click()
+  }
+  expect(ids).toEqual(Array.from({ length: count }, (_, n) => 'legacy-' + n))
 })
