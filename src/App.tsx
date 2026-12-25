@@ -259,6 +259,7 @@ const REST_TIMER_KEY = 'fitness-hub-rest-timer'
 const PUBLIC_APP_URL = 'https://echonad3.github.io/fitness_hub/'
 const APK_DOWNLOAD_URL = 'https://github.com/echoNad3/fitness_hub/releases/latest/download/app-debug.apk'
 const SYNC_DEBOUNCE_MS = 900
+const RECENT_RECOVERY_COUNT = 20
 const DEFAULT_REST_SECONDS = 90
 const HOME_REFRESH_THRESHOLD_PX = 64
 const HOME_REFRESH_MAX_PULL_PX = 96
@@ -3383,6 +3384,11 @@ function App() {
     )
   }
 
+  const openRecoveryCopies = () => {
+    setShowOlderCopies(false)
+    setRecoveryDialog({ mode: 'list' })
+  }
+
   const createManualRecoveryCopy = async () => {
     setRecoveryError('')
     const result = await storeRecoveryCopy('manual')
@@ -3540,7 +3546,7 @@ function App() {
           onChange={(event) => void importData(event)}
         />
 
-        <button className="set-row" type="button" onClick={() => setRecoveryDialog({ mode: 'list' })}>
+        <button className="set-row" type="button" onClick={openRecoveryCopies}>
           <span className="set-main">
             <strong>Recovery copies</strong>
             <small className={recoveryLocalError ? 'set-note-error' : undefined} role="status">
@@ -5151,7 +5157,7 @@ function App() {
                   : copies.length ? 'Saved on this device' : 'No copies yet'
             const usage = recoveryStorageUsage()
             const protectedCount = copies.filter(isProtectedRecoveryCopy).length
-            const older = new Set(copies.filter(c => c.reason === 'before-cloud-replace' && isProtectedRecoveryCopy(c)).slice(5))
+            const olderCount = copies.length - RECENT_RECOVERY_COUNT
             const minutes = new Set<number>()
             const repeated = new Set<number>()
             for (const copy of copies) {
@@ -5159,6 +5165,26 @@ function App() {
               if (minutes.has(minute)) repeated.add(minute)
               minutes.add(minute)
             }
+            const renderCopy = (copy: RecoverySnapshot) => (
+              <button
+                className="choice recovery-choice"
+                type="button"
+                key={copy.id}
+                onClick={() => setRecoveryDialog({ mode: 'details', id: copy.id })}
+              >
+                <span className="recovery-choice-main">
+                  <strong>{recoveryReasonLabel(copy.reason)}</strong>
+                  <span className="recovery-choice-meta">
+                    <small>{formatAbsolute(copy.createdAt, repeated.has(Math.floor(copy.createdAt / 60000)))}</small>
+                  </span>
+                  <span className="recovery-choice-flags">
+                    <small>{locationLabel(copy)}</small>
+                    {isProtectedRecoveryCopy(copy) ? <em>{onlyProtectedHere(copy) ? 'Protected here' : 'Protected'}</em> : <small>Replaced automatically</small>}
+                  </span>
+                </span>
+                <Icon name="forward" size={18} />
+              </button>
+            )
             return (
               <Dialog title="Recovery copies">
                 <p className="dialog-help">Device and account each keep up to 20 copies or 20 MB. Protected copies are extra and stay until deleted.</p>
@@ -5205,37 +5231,19 @@ function App() {
                     <Icon name="plus" size={18} />
                     <span>Create copy now</span>
                   </button>
-                  {copies.filter(c => showOlderCopies || !older.has(c)).map((copy) => (
-                    <button
-                      className="choice recovery-choice"
-                      type="button"
-                      key={copy.id}
-                      onClick={() => setRecoveryDialog({ mode: 'details', id: copy.id })}
-                    >
-                      <span className="recovery-choice-main">
-                        <strong>{recoveryReasonLabel(copy.reason)}</strong>
-                        <span className="recovery-choice-meta">
-                          <small>{formatAbsolute(copy.createdAt, repeated.has(Math.floor(copy.createdAt / 60000)))}</small>
-                        </span>
-                        <span className="recovery-choice-flags">
-                          <small>{locationLabel(copy)}</small>
-                          {isProtectedRecoveryCopy(copy) ? <em>{onlyProtectedHere(copy) ? 'Protected here' : 'Protected'}</em> : <small>Replaced automatically</small>}
-                        </span>
-                      </span>
-                      <Icon name="forward" size={18} />
-                    </button>
-                  ))}
-                  {older.size > 0 && (
+                  {copies.slice(0, RECENT_RECOVERY_COUNT).map(renderCopy)}
+                  {olderCount > 0 && (
                     <button type="button" className="choice" aria-expanded={showOlderCopies}
                       onClick={() => setShowOlderCopies(expanded => !expanded)}>
-                      {showOlderCopies ? 'Hide older protected copies' : `Older protected copies (${older.size})`}
+                      {showOlderCopies ? 'Hide older copies' : `Older copies (${olderCount})`}
                     </button>
                   )}
+                  {showOlderCopies && copies.slice(RECENT_RECOVERY_COUNT).map(renderCopy)}
                 </div>
                 {recoveryStore.copies.length === 0 && (
                   <p className="dialog-help recovery-empty">No recovery copies yet.</p>
                 )}
-                <button className="choice-cancel" type="button" onClick={() => { setShowOlderCopies(false); setRecoveryDialog(null) }}>
+                <button className="choice-cancel" type="button" onClick={() => setRecoveryDialog(null)}>
                   Close
                 </button>
               </Dialog>
@@ -5415,7 +5423,7 @@ function App() {
             {(recoveryLocalError || recoverySyncStatus === 'error') && (
               <button className="choice" type="button" onClick={() => {
                 setAccountDialogOpen(false)
-                setRecoveryDialog({ mode: 'list' })
+                openRecoveryCopies()
               }}>
                 <Icon name="history" size={18} /><span>Manage recovery copies</span>
               </button>

@@ -75,6 +75,53 @@ test('long dates keep recovery badges in the same position as short dates', asyn
   await expect(page.getByText('Protected until deleted', { exact: true })).toBeVisible()
 })
 
+test('only the newest 20 copies show until older copies are expanded', async ({ page }) => {
+  const now = Date.parse('2026-12-25T10:00:00Z')
+  await page.clock.setFixedTime(new Date(now))
+  const copies = Array.from({ length: 20 }, (_, i) =>
+    createRecoverySnapshot({ sessions: [], restSeconds: 100 + i }, i % 2 ? 'before-workout-edit' : 'manual', {
+      id: 'copy-' + i, now: now - (i + 1) * 86_400_000,
+    }))
+  await page.addInitScript(copies => {
+    localStorage.setItem('fitness-hub-recovery-v1', JSON.stringify({ copies, deletedIds: [] }))
+  }, copies.reverse())
+  await page.route('**/android-release.json*', route => route.fulfill({ json: { build: 82, publishedAt: now } }))
+  await page.goto('/')
+  await page.getByRole('button', { name: /Settings Backups/ }).click()
+  const open = page.getByRole('button', { name: /Recovery copies/ })
+  await open.click()
+  const list = page.getByRole('dialog', { name: 'Recovery copies' })
+  const rows = list.locator('.recovery-choice')
+  const toggle = list.getByRole('button', { name: /older copies/i })
+  await expect(rows).toHaveCount(20)
+  await expect(toggle).toHaveCount(0)
+  const original = await rows.allTextContents()
+  await expect(rows.first()).toContainText('24 Dec')
+  await expect(rows.last()).toContainText('5 Dec')
+
+  await list.getByRole('button', { name: 'Create copy now' }).click()
+  await expect(toggle).toHaveText('Older copies (1)')
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(rows).toHaveCount(20)
+  await expect(rows.first()).toContainText('25 Dec')
+  expect((await rows.allTextContents()).slice(1)).toEqual(original.slice(0, 19))
+  await toggle.press('Enter')
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(rows).toHaveCount(21)
+  expect((await rows.allTextContents()).slice(1)).toEqual(original)
+  await page.keyboard.press('Tab')
+  await expect(rows.last()).toBeFocused()
+  await expect(rows.last()).toContainText('Replaced automatically')
+  await toggle.click()
+  await expect(rows).toHaveCount(20)
+  await toggle.click()
+  await page.keyboard.press('Escape')
+  await expect(list).toHaveCount(0)
+  await open.click()
+  await expect(rows).toHaveCount(20)
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+})
+
 test('account verification details are readable and reachable by keyboard', async ({ page }, testInfo) => {
   const dialog = await openDeviceArchive(page, true)
   const summary = dialog.locator('summary')
