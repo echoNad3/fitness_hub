@@ -1,4 +1,4 @@
-import { isRecord, isValidTemplates } from './dataValidation.ts'
+import { isRecord, isValidSessions, isValidTemplates } from './dataValidation.ts'
 import { getInitializedRecoveryStore, getRecoveryStoreRaw, initializeRecoveryStorage, persistRecoveryStoreValue } from './recoveryStorage.ts'
 
 export const RECOVERY_STORAGE_KEY = 'fitness-hub-recovery-v1'
@@ -264,10 +264,33 @@ export function mergeRecoverySnapshots(
   }
 }
 
-// Older editors left preferences for removed exercises behind. Only omit obsolete
-// selections when using a verified copy. Keep the archived payload and its hash intact.
+// In 1.0, viewing History marked even a finished session as current. Starting
+// B also left A marked current. Only adapt that old navigation map, after
+// checking the original checksum. Every pointer must resolve to its own workout.
+function legacyResumeState(data: unknown): unknown {
+  if (!isRecord(data) || data.programs !== undefined || data.activeProgramId !== undefined ||
+      !isRecord(data.currentSessionByWorkout)) return data
+  const pointers = Object.entries(data.currentSessionByWorkout)
+  if (!pointers.length || pointers.length > 2 || !isValidSessions(data.sessions)) return data
+  const sessions = data.sessions as Array<{
+    id: string; workoutId: string; createdAt: number; finishedAt?: number; programId?: string; workoutSnapshot?: unknown
+  }>
+  if (sessions.some(s => s.programId !== undefined || s.workoutSnapshot !== undefined ||
+      (s.workoutId !== 'workout-a' && s.workoutId !== 'workout-b'))) return data
+  let latest: typeof sessions[number] | undefined
+  for (const [workoutId, id] of pointers) {
+    const session = sessions.find(s => s.id === id && s.workoutId === workoutId)
+    if (!session) return data
+    if (session.finishedAt === undefined && (!latest || session.createdAt > latest.createdAt)) latest = session
+  }
+  if (latest && pointers.length === 1) return data
+  return { ...data, currentSessionByWorkout: latest ? { [latest.workoutId]: latest.id } : {} }
+}
+
+// Keep the archived payload and its hash intact. The compatibility view is
+// also subject to full backup validation, including all sessions and results.
 export function recoveryBackupData(copy: RecoverySnapshot): unknown {
-  const { data } = copy
+  const data = legacyResumeState(copy.data)
   if (!isRecord(data) || !isRecord(data.variantPrefs) || !isValidTemplates(data.templates)) return data
   type Template = { groups: Array<{ id: string; variants: Array<{ id: string }> }> }
   const groupByVariant = new Map((data.templates as Template[]).flatMap(t =>

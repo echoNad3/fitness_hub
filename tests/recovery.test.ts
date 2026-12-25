@@ -245,6 +245,53 @@ const templates = [{
   }],
 }]
 
+test('1.0 backups keep completed and unfinished A/B workouts while resuming only the newest open one', () => {
+  const a = { ...session, finishedAt: undefined }
+  const b = { ...a, id: 'later', workoutId: 'workout-b', createdAt: 300 }
+  const both = { 'workout-a': a.id, 'workout-b': b.id }
+  const cases = [
+    { sessions: [session], pointers: { 'workout-a': session.id }, resume: {} },
+    { sessions: [b, session], pointers: both, resume: { 'workout-b': b.id } },
+    { sessions: [a, b], pointers: both, resume: { 'workout-b': b.id } },
+  ]
+  for (const { sessions, pointers, resume } of cases) {
+    const data = { sessions, currentSessionByWorkout: pointers }
+    const copy = createRecoverySnapshot(data, 'before-workout-edit', { id: 'old-ab', now: 500 })
+    delete copy.retention
+    copy.hash = copy.hash.slice(3)
+    const raw = JSON.stringify(copy)
+    assert.equal(isValidBackup(copy.data), false)
+    assert.equal(isRecoverySnapshot(copy, isValidBackup), true)
+    const expected = { ...JSON.parse(raw).data, currentSessionByWorkout: resume }
+    assert.deepEqual(recoveryBackupData(copy), expected)
+    assert.deepEqual(recoveryUploadCopy(copy, isValidBackup).data, expected)
+    assert.equal(isValidBackup(expected), true)
+    const remote = { ...copy, data: { sessions: expected.sessions, currentSessionByWorkout: pointers } }
+    assert.deepEqual(verifiedRecoverySnapshot(remote, isValidBackup, copy), copy)
+    assert.equal(verifiedRecoverySnapshot({ ...remote, data: expected }, isValidBackup, copy), null)
+    assert.equal(JSON.stringify(copy), raw)
+  }
+})
+
+test('obsolete resume pointers cannot excuse broken history, unknown IDs, modern records or mismatched checksums', () => {
+  const data = { sessions: [session], currentSessionByWorkout: { 'workout-a': session.id } }
+  for (const bad of [
+    { ...data, sessions: [{ ...session, finishedAt: 1 }] },
+    { ...data, sessions: [session, session] },
+    { ...data, currentSessionByWorkout: { 'workout-b': session.id } },
+    { ...data, currentSessionByWorkout: { 'workout-a': 'missing' } },
+    { ...data, currentSessionByWorkout: { 'workout-a': 1 } },
+    { ...data, templates, programs: [{ id: 'p', name: 'Plan', workoutIds: ['workout-a'], createdAt: 1 }], activeProgramId: 'p' },
+    { ...data, sessions: [{ ...session, workoutSnapshot: templates[0] }] },
+  ]) {
+    const copy = createRecoverySnapshot(bad, 'manual', { id: 'bad', now: 500 })
+    assert.equal(isRecoverySnapshot(copy, isValidBackup), false)
+    assert.throws(() => recoveryUploadCopy(copy, isValidBackup))
+  }
+  const badHash = { ...createRecoverySnapshot(data, 'manual', { id: 'bad', now: 500 }), hash: '10-12345678' }
+  assert.equal(isRecoverySnapshot(badHash, isValidBackup), false)
+})
+
 test('verified old copies with removed preferences keep the original snapshot and every session', () => {
   const data = { ...original.data, templates, variantPrefs: { g: 'v', removed: 'retired' } }
   const snapshot = createRecoverySnapshot(data, 'before-workout-edit', { id: 'archive', now: 1 })
