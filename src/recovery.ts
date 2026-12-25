@@ -1,3 +1,4 @@
+import { isRecord, isValidTemplates } from './dataValidation.ts'
 import { getInitializedRecoveryStore, getRecoveryStoreRaw, initializeRecoveryStorage, persistRecoveryStoreValue } from './recoveryStorage.ts'
 
 export const RECOVERY_STORAGE_KEY = 'fitness-hub-recovery-v1'
@@ -36,6 +37,7 @@ export type RecoveryStore = {
   copies: RecoverySnapshot[]
   deletedIds: string[]
   pendingDeletes?: Record<string, string>
+  removedProofs?: Record<string, string>
 }
 
 const RECOVERY_REASON_SET = new Set<RecoveryReason>(RECOVERY_REASONS)
@@ -262,43 +264,88 @@ export function mergeRecoverySnapshots(
   }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+// Older editors left preferences for removed exercises behind. Only omit obsolete
+// selections when using a verified copy. Keep the archived payload and its hash intact.
+export function recoveryBackupData(copy: RecoverySnapshot): unknown {
+  const { data } = copy
+  if (!isRecord(data) || !isRecord(data.variantPrefs) || !isValidTemplates(data.templates)) return data
+  type Template = { groups: Array<{ id: string; variants: Array<{ id: string }> }> }
+  const groupByVariant = new Map((data.templates as Template[]).flatMap(t =>
+    t.groups.flatMap(g => g.variants.map(v => [v.id, g.id] as const))))
+  const prefs = Object.entries(data.variantPrefs)
+  const active: Array<[string, string]> = []
+  for (const [group, id] of prefs) {
+    // Leave malformed and cross-group selections for strict validation to reject.
+    if (!group.trim() || typeof id !== 'string' || !id.trim()) return data
+    const currentGroup = groupByVariant.get(id)
+    if (currentGroup === undefined) continue
+    if (currentGroup !== group) return data
+    active.push([group, id])
+  }
+  return active.length === prefs.length ? data : { ...data, variantPrefs: Object.fromEntries(active) }
 }
 
-function isNonEmptyOwner(owner: unknown) {
-  return typeof owner === 'string' && owner.length > 0
+export function verifiedRecoverySnapshot(
+  value: unknown,
+  isValidData: (data: unknown) => boolean,
+  witness?: RecoverySnapshot,
+): RecoverySnapshot | null {
+  if (!isRecord(value)) return null
+  const { id, createdAt, owner, reason, hash, retention, data } = value
+  if (typeof id !== 'string' || !id.trim() ||
+    typeof createdAt !== 'number' || createdAt <= 0 || !Number.isFinite(new Date(createdAt).getTime()) ||
+    (owner !== undefined && (typeof owner !== 'string' || !owner.trim())) ||
+    typeof reason !== 'string' || !RECOVERY_REASON_SET.has(reason as RecoveryReason) ||
+    typeof hash !== 'string' || !hash ||
+    (retention !== undefined && retention !== 'rolling' && retention !== 'protected')) return null
+  const copy: RecoverySnapshot = { id, createdAt, reason: reason as RecoveryReason, hash, data }
+  if (owner !== undefined) copy.owner = owner
+  if (retention !== undefined) copy.retention = retention
+  try {
+    const details = recoveryDataHash(data)
+    if (details.hash !== hash) {
+      if (!/^\d+-[0-9a-f]{8}$/.test(hash)) return null
+      if (fingerprint(JSON.stringify(data)) !== hash) {
+        // PostgreSQL jsonb can reorder an old snapshot's keys. Require a separately
+        // verifiable original, compare every field and keep its verifiable order on disk.
+        if (!witness || witness.id !== id || witness.hash !== hash ||
+          (owner && witness.owner && owner !== witness.owner)) return null
+        const original = verifiedRecoverySnapshot(witness, isValidData)
+        if (!original || info(original).serialized !== details.serialized) return null
+        copy.data = original.data
+      }
+    }
+    if (!isValidData(copy.data)) {
+      const usable = recoveryBackupData(copy)
+      if (usable === copy.data || !isValidData(usable)) return null
+    }
+    copyInfo.set(copy, details)
+    return copy
+  } catch {
+    return null
+  }
 }
 
 export function isRecoverySnapshot(
   value: unknown,
   isValidData: (data: unknown) => boolean,
 ): value is RecoverySnapshot {
-  if (!isRecord(value)) return false
-  const structurallyValid = (
-    typeof value.id === 'string' &&
-    value.id.trim().length > 0 &&
-    typeof value.createdAt === 'number' &&
-    Number.isFinite(new Date(value.createdAt).getTime()) &&
-    (value.owner === undefined || isNonEmptyOwner(value.owner)) &&
-    value.createdAt > 0 &&
-    typeof value.reason === 'string' &&
-    RECOVERY_REASON_SET.has(value.reason as RecoveryReason) &&
-    typeof value.hash === 'string' &&
-    value.hash.length > 0 &&
-    (value.retention === undefined || value.retention === 'rolling' || value.retention === 'protected') &&
-    isValidData(value.data)
-  )
-  if (!structurallyValid) return false
+  const verified = verifiedRecoverySnapshot(value, isValidData)
+  if (!verified) return false
+  copyInfo.set(value as RecoverySnapshot, info(verified))
+  return true
+}
 
-  try {
-    const details = recoveryDataHash(value.data)
-    const valid = details.hash === value.hash || fingerprint(JSON.stringify(value.data)) === value.hash
-    if (valid) copyInfo.set(value as RecoverySnapshot, details)
-    return valid
-  } catch {
-    return false
-  }
+// For newly queued uploads only. Never rehash an unchecked payload or change the device original.
+export function recoveryUploadCopy(copy: RecoverySnapshot, isValidData: (data: unknown) => boolean): RecoverySnapshot {
+  const verified = verifiedRecoverySnapshot(copy, isValidData)
+  if (!verified) throw new Error('Recovery copy could not be verified.')
+  const data = recoveryBackupData(verified)
+  if (data !== verified.data && !isValidData(data)) throw new Error('Recovery copy could not be verified.')
+  const details = data === verified.data ? info(verified) : recoveryDataHash(data)
+  const uploaded = { ...verified, data, hash: details.hash }
+  copyInfo.set(uploaded, details)
+  return uploaded
 }
 
 export function normalizeRecoverySnapshots(

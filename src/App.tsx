@@ -1,7 +1,6 @@
 ﻿import { cloneWorkoutData, parseWeight, scrollBehavior } from './workoutValues'
 import { CloudWriteConflictError } from './cloudWrite'
 import { canonicalRecoveryJson } from './recovery'
-import { recoveryReady, quarantinedIds } from './recoveryStorage'
 import { preserveDamagedAccount, watchWorkoutStorage, workoutOwner, workoutTimestamp, staleWorkoutTab, waitForWorkoutWrites, flagDamagedWorkout } from './workoutStorage'
 import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ErrorBoundary } from './ErrorBoundary'
@@ -85,6 +84,8 @@ import {
   loadRecoveryStore,
   mergeRecoverySnapshots,
   persistRecoveryStore,
+  recoveryBackupData,
+  recoveryUploadCopy,
   recoveryDataHash,
   recoveryReasonLabel,
   isProtectedRecoveryCopy,
@@ -93,8 +94,8 @@ import {
   type RecoverySnapshot,
   type RecoveryStore,
 } from './recovery'
-import { missingRecoveryIds, pendingRecoveryUploads, preserveBeforeCloudReplacement } from './recoverySync'
-import { recoveryStorageUsage } from './recoveryStorage'
+import { checkRecoveryIndex, pendingRecoveryUploads, preserveBeforeCloudReplacement, removedCopyProof, type RecoveryIssue } from './recoverySync'
+import { recoveryReady, recoveryStorageUsage, canRepairRecoveryRecord } from './recoveryStorage'
 import { readWorkoutData, persistWorkoutData, workoutDataLoadedSafely } from './workoutStorage'
 import { historyVisibleCount, HISTORY_DAYS } from './historyPagination'
 import type { ExerciseVariant, PreviousResult, ResultStatus, WorkoutId } from './workoutTypes'
@@ -885,6 +886,10 @@ function App() {
     !copy.owner || copy.owner === cloudUser?.id) }), [archive, cloudUser?.id])
   const [recoveryDialog, setRecoveryDialog] = useState<RecoveryDialog | null>(null)
   const [recoverySyncStatus, setRecoverySyncStatus] = useState<RecoverySyncStatus>('device-only')
+  const [confirmedCopies, setConfirmedCopies] = useState(new Map<string, string>())
+  const [protectedInAccount, setProtectedInAccount] = useState(new Set<string>())
+  const [showOlderCopies, setShowOlderCopies] = useState(false)
+  const [recoveryIssues, setRecoveryIssues] = useState<RecoveryIssue[]>([])
   const [recoveryError, setRecoveryError] = useState('')
   const [recoveryLocalError, setRecoveryLocalError] = useState(() => !recoveryStorageUsage().available)
   const [recoveryMessage, setRecoveryMessage] = useState('')
@@ -1189,6 +1194,14 @@ function App() {
           if (!accountCopy && (getStored(SYNCED_ACCOUNT_KEY) !== userId || (workoutOwner() !== undefined && workoutOwner() !== userId))) throw new Error('Save a local backup before switching accounts.')
           const index = await loadCloudRecoveryIndex(userId)
           if (cloudUserRef.current?.id !== userId) throw new Error('Account changed. Retry sync.')
+          if (index.length) {
+            const check = await checkRecoveryIndex({
+              owner: userId, archive: recoveryStoreRef.current.copies, index, pending: [], deleted: [],
+              read: ids => loadCloudRecoverySnapshots(userId, ids), validate: isValidBackup,
+              canUse: canRepairRecoveryRecord, removedProofs: recoveryStoreRef.current.removedProofs,
+            })
+            if (check.issues.length || cloudUserRef.current?.id !== userId) throw new Error('Save a backup file before retrying sync.')
+          }
           const now = index.reduce((latest, copy) => Number.isFinite(copy.createdAt) ? Math.max(latest, copy.createdAt + 1) : latest, Date.now())
           const snapshot = createRecoverySnapshot(sourceData, 'before-cloud-replace', { id: createId(), now })
           await saveCloudRecoverySnapshots(userId, [snapshot])
@@ -1218,6 +1231,7 @@ function App() {
     recoverySyncRunningRef.current = true
     recoverySyncQueuedRef.current = false
     setRecoverySyncStatus('syncing')
+    setRecoveryIssues([])
     setRecoveryError('')
     const generation = accountGeneration.current
     const active = () => generation === accountGeneration.current && cloudUserRef.current?.id === user.id && syncReadyRef.current
@@ -1231,35 +1245,12 @@ function App() {
       if (!active()) return
       const revision = recoveryRevisionRef.current
       const archive = recoveryStoreRef.current
-      const local = archive.copies.filter(c => c.owner === user.id)
       const pending = Object.entries(archive.pendingDeletes ?? {}).filter(([,owner]) => owner === user.id).map(([id]) => id)
-      const legacy = new Map(archive.copies.filter(c => !c.owner).map(c => [c.id, c]))
-      const blocked = new Set([...quarantinedIds(), ...archive.copies.filter(c => c.owner && c.owner !== user.id).map(c => c.id)])
-      const knownDeletedIds = [...new Set([...remoteDeletedIds, ...pending])]
-      const missing = missingRecoveryIds(local, remoteIndex, knownDeletedIds).filter(id => !blocked.has(id))
-      const byId = new Map(local.map(c => [c.id, c]))
-      // Verify remote payloads before pinning or deleting them, even on a matching index hash.
-      const inspect = [...new Set([...missing, ...remoteIndex.filter(meta => pending.includes(meta.id) ||
-        (byId.has(meta.id) && isProtectedRecoveryCopy(byId.get(meta.id)!) && !isProtectedRecoveryCopy(meta))).map(m => m.id)])]
-      const raw = await loadCloudRecoverySnapshots(user.id, inspect)
-      if (!active()) return
-      const valid = new Map(raw.filter((c): c is RecoverySnapshot => isRecoverySnapshot(c, isValidBackup)).map(c => [c.id, c]))
-      for (const id of inspect) {
-        const c = valid.get(id)
-        const previous = byId.get(id) ?? legacy.get(id)
-        if (!c || (previous && (previous.hash !== c.hash ||
-          canonicalRecoveryJson(previous.data) !== canonicalRecoveryJson(c.data)))) blocked.add(id)
-      }
-      const remote = remoteIndex.flatMap(meta => {
-        // A pre-upgrade device copy can already exist in this account. Verify both
-        // payloads, keep the device copy private, and never upload it implicitly.
-        if (blocked.has(meta.id) || legacy.has(meta.id)) return []
-        const copy = valid.get(meta.id) ?? byId.get(meta.id)
-        return copy ? [{ ...copy, owner: user.id,
-          retention: isProtectedRecoveryCopy(copy) || isProtectedRecoveryCopy(meta) ? 'protected' as const : 'rolling' as const,
-        }] : []
+      const { local, remote, confirmed, issues } = await checkRecoveryIndex({
+        owner: user.id, archive: archive.copies, index: remoteIndex, pending, deleted: remoteDeletedIds,
+        read: ids => loadCloudRecoverySnapshots(user.id, ids), validate: isValidBackup,
+        canUse: canRepairRecoveryRecord, removedProofs: archive.removedProofs,
       })
-      const merged = mergeRecoverySnapshots(local, remote, knownDeletedIds)
       const changed = () => {
         if (!active()) return true
         if (revision === recoveryRevisionRef.current) return false
@@ -1267,31 +1258,51 @@ function App() {
         return true
       }
       if (changed()) return
-      // Inserting even a different snapshot can trigger server rotation.
-      if (remoteIndex.some(m => blocked.has(m.id))) throw new Error('Some account copies could not be verified. They were left unchanged in your account.')
+      setRecoveryIssues(issues)
+      setConfirmedCopies(confirmed)
+      setProtectedInAccount(new Set(remoteIndex.filter(isProtectedRecoveryCopy).map(c => c.id)))
+      if (issues.length) {
+        setRecoverySyncStatus('error')
+        setRecoveryError('Some account copies could not be verified. No account copies were changed.')
+        return
+      }
+      const merged = mergeRecoverySnapshots(local, remote, [...remoteDeletedIds, ...pending])
       const stillCurrent = () => !changed()
-      await saveCloudRecoverySnapshots(user.id, pendingRecoveryUploads(merged.copies, remoteIndex).filter(c => !blocked.has(c.id)), stillCurrent)
+      const uploads = pendingRecoveryUploads(merged.copies, remoteIndex).map(c => recoveryUploadCopy(c, isValidBackup))
+      await saveCloudRecoverySnapshots(user.id, uploads, stillCurrent)
       if (changed()) return
+      if (uploads.length) {
+        // A deletion tombstone can suppress an insert without returning an HTTP error.
+        const index = new Map((await loadCloudRecoveryIndex(user.id)).map(c => [c.id, c]))
+        if (changed()) return
+        if (uploads.some(c => {
+          const row = index.get(c.id)
+          return !row || row.hash !== c.hash || (isProtectedRecoveryCopy(c) && !isProtectedRecoveryCopy(row))
+        })) throw new Error('The account did not confirm every new copy. Retry sync.')
+      }
       // Only explicit user deletions travel to the account. Server rotation has its own guard.
-      const deletions = pending.filter(id => !blocked.has(id))
-      await saveCloudRecoveryDeletedIds(user.id, deletions.filter(id => !remoteDeletedIds.includes(id)), stillCurrent)
+      await saveCloudRecoveryDeletedIds(user.id, pending.filter(id => !remoteDeletedIds.includes(id)), stillCurrent)
       if (changed()) return
-      await deleteCloudRecoverySnapshots(user.id, deletions, stillCurrent)
+      await deleteCloudRecoverySnapshots(user.id, pending, stillCurrent)
       if (changed()) return
+      const uploaded = new Map(uploads.map(c => [c.id, c]))
+      const accountCopies = merged.copies.map(c => uploaded.get(c.id) ?? c)
       const stored = await applyRecoveryStore(current => {
         if (changed()) return current
-        const ids = new Set(merged.copies.map(c => c.id))
+        const ids = new Set(accountCopies.map(c => c.id))
         return {
-          copies: [...current.copies.filter(c => c.owner !== user.id), ...merged.copies].sort((a,b) => b.createdAt - a.createdAt),
-          deletedIds: current.deletedIds.filter(id => !ids.has(id) && !deletions.includes(id)),
-          pendingDeletes: Object.fromEntries(Object.entries(current.pendingDeletes ?? {}).filter(([id]) => !deletions.includes(id))),
+          ...current,
+          copies: [...current.copies.filter(c => c.owner !== user.id), ...accountCopies].sort((a,b) => b.createdAt - a.createdAt),
+          deletedIds: current.deletedIds.filter(id => !ids.has(id) && !pending.includes(id)),
+          pendingDeletes: Object.fromEntries(Object.entries(current.pendingDeletes ?? {}).filter(([id]) => !pending.includes(id))),
         }
       }, false)
       if (changed()) return
       if (!stored) throw new Error('Recovery copies could not be saved on this device.')
+      setConfirmedCopies(new Map([...confirmed, ...accountCopies.map(c => [c.id, c.hash] as const)]))
       setRecoverySyncStatus('synced')
     } catch (error) {
-      if (cloudUserRef.current?.id === user.id) {
+      if (active()) {
         setRecoverySyncStatus('error')
         setRecoveryError(errorMessage(error))
       }
@@ -1579,6 +1590,12 @@ function App() {
         choiceRef.current = null
         setSyncConflict(null)
         setRecoveryDialog(null)
+        setConfirmedCopies(new Map())
+        setProtectedInAccount(new Set())
+        setRecoveryIssues([])
+        setRecoveryError('')
+        setRecoveryMessage('')
+        setShowOlderCopies(false)
         setAccountRepair(null)
         const last = user ? Number(getStored(LAST_SYNCED_KEY + ':' + user.id)) : 0
         setLastSyncedAt(last > 0 ? last : null)
@@ -3133,12 +3150,12 @@ function App() {
 
   const recoveryCountLabel = (() => {
     const count = recoveryStore.copies.length
-    if (count === 0) return 'No recovery copies yet'
+    if (count === 0) return recoverySyncStatus === 'error' ? 'Cloud sync paused' : 'No recovery copies yet'
     const copies = `${count} ${count === 1 ? 'copy' : 'copies'}`
     if (!cloudUser) return `${copies} on this device`
     if (recoverySyncStatus === 'syncing') return `${copies} · Syncing…`
     if (recoverySyncStatus === 'error') return `${copies} · Cloud sync paused`
-    if (recoverySyncStatus === 'synced') return copies + (recoveryStore.copies.some(c => !c.owner) ? ' · Includes device-only copies' : ' · Cloud synced')
+    if (recoverySyncStatus === 'synced') return copies + (recoveryStore.copies.some(c => !c.owner && confirmedCopies.get(c.id) !== c.hash) ? ' · Includes device-only copies' : ' · Cloud synced')
     return `${copies} on this device`
   })()
 
@@ -3381,18 +3398,23 @@ function App() {
 
   const recoveryCopyIsCurrent = (copy: RecoverySnapshot) => {
     try {
-      return recoveryDataHash(dataRef.current).hash === recoveryDataHash(normalizeData(copy.data)).hash
+      return recoveryDataHash(dataRef.current).hash === recoveryDataHash(normalizeData(recoveryBackupData(copy))).hash
     } catch {
       return false
     }
   }
 
   const restoreRecoveryCopy = (copy: RecoverySnapshot) => {
-    if (!isValidBackup(copy.data)) {
+    const source = recoveryBackupData(copy)
+    if (!isRecord(source) || !Array.isArray(source.sessions) || !isValidBackup(source) || !isRecoverySnapshot(copy, isValidBackup)) {
       setRecoveryError('This recovery copy is damaged. Nothing was restored.')
       return
     }
-    const restored = normalizeData(copy.data)
+    const restored = normalizeData(source)
+    if (!isValidBackup(restored) || restored.sessions.length !== source.sessions.length) {
+      setRecoveryError('Could not verify every workout. Nothing was restored.')
+      return
+    }
     if (exceedsBackupLimit(restored)) {
       setRecoveryError('This copy is too large after conversion. Nothing was restored.')
       return
@@ -3404,7 +3426,7 @@ function App() {
       confirmLabel: 'Restore',
       onCancel: () => setRecoveryDialog({ mode: 'details', id: copy.id }),
       onConfirm: async () => {
-        if (!isValidBackup(copy.data) || await storeRecoveryCopy('before-restore') === 'error') {
+        if (!isRecoverySnapshot(copy, isValidBackup) || await storeRecoveryCopy('before-restore') === 'error') {
           setConfirmDialog(null)
           setRecoveryDialog({ mode: 'details', id: copy.id })
           return false
@@ -3418,17 +3440,29 @@ function App() {
   }
 
   const confirmRecoveryCopyDeletion = (copy: RecoverySnapshot) => {
+    const account = cloudUser?.id
+    const matched = account && confirmedCopies.get(copy.id) === copy.hash
+    const deleteFrom = account && copy.owner === account ? account : undefined
     setRecoveryDialog(null)
     setConfirmDialog({
       title: 'Delete recovery copy?',
-      message: cloudUser && copy.owner === cloudUser.id
+      message: deleteFrom
         ? 'This removes it from this device and your account.'
-        : 'This removes it from this device.',
+        : matched ? 'This removes it from this device. The matching account copy stays in your account.'
+          : 'This removes it from this device.',
       confirmLabel: 'Delete',
       danger: true,
       onCancel: () => setRecoveryDialog({ mode: 'details', id: copy.id }),
       onConfirm: async () => {
-        const deleted = await applyRecoveryStore((current) => deleteRecoverySnapshot(current, copy.id, cloudUser && copy.owner === cloudUser.id ? cloudUser.id : undefined), true)
+        const proof = account && (matched || deleteFrom) && isRecoverySnapshot(copy, isValidBackup)
+          ? await removedCopyProof(account, copy, copy.data).catch(() => null) : undefined
+        let removed = false
+        const deleted = proof !== null && await applyRecoveryStore(current => {
+          if (cloudUserRef.current?.id !== account || !current.copies.some(c => c.id === copy.id && c.hash === copy.hash && c.owner === copy.owner)) return current
+          const next = deleteRecoverySnapshot(current, copy.id, deleteFrom)
+          removed = true
+          return proof ? { ...next, removedProofs: { ...current.removedProofs, [copy.id]: proof } } : next
+        }, true) && removed
         if (!deleted) {
           setRecoveryError('Recovery copy could not be deleted on this device.')
           setConfirmDialog(null)
@@ -5101,45 +5135,68 @@ function App() {
       )}
       {recoveryDialog &&
         (() => {
+          const copies = recoveryStore.copies
+          const onlyProtectedHere = (copy: RecoverySnapshot) => !copy.owner && isProtectedRecoveryCopy(copy) &&
+            confirmedCopies.get(copy.id) === copy.hash && !protectedInAccount.has(copy.id)
+          const locationLabel = (copy: RecoverySnapshot) => {
+            if (!cloudUser) return 'On this device'
+            if (confirmedCopies.get(copy.id) === copy.hash) return 'In account'
+            return copy.owner ? 'Pending sync' : 'Device only'
+          }
           if (recoveryDialog.mode === 'list') {
-            const statusLabel =
-              recoveryStore.copies.length === 0
-                ? 'No copies yet'
-                : !cloudUser
-                  ? 'Saved on this device'
-                  : recoverySyncStatus === 'syncing'
-                    ? 'Syncing copies…'
-                    : recoverySyncStatus === 'synced'
-                      ? 'Cloud synced'
-                      : recoverySyncStatus === 'error'
-                        ? 'Cloud sync paused'
-                        : 'Saved on this device'
             const statusClass = cloudUser ? recoverySyncStatus : 'device-only'
-            const statusNote = !cloudUser
-              ? 'Sign in to sync across devices.'
-              : recoverySyncStatus === 'synced'
-                ? recoveryStore.copies.some(c => !c.owner) ? 'Device-only copies stay on this phone.' : 'Available on signed-in devices.'
-                : recoverySyncStatus === 'syncing'
-                  ? 'Updating signed-in devices.'
-                  : 'Saved on this device.'
+            const statusLabel = statusClass === 'error' ? 'Cloud sync paused'
+              : statusClass === 'syncing' ? 'Syncing copies…'
+                : statusClass === 'synced' ? 'Cloud synced'
+                  : copies.length ? 'Saved on this device' : 'No copies yet'
+            const usage = recoveryStorageUsage()
+            const protectedCount = copies.filter(isProtectedRecoveryCopy).length
+            const older = new Set(copies.filter(c => c.reason === 'before-cloud-replace' && isProtectedRecoveryCopy(c)).slice(5))
+            const minutes = new Set<number>()
+            const repeated = new Set<number>()
+            for (const copy of copies) {
+              const minute = Math.floor(copy.createdAt / 60000)
+              if (minutes.has(minute)) repeated.add(minute)
+              minutes.add(minute)
+            }
             return (
               <Dialog title="Recovery copies">
-                <p className="dialog-help">Keep up to 20 copies or 20 MB. Older copies are replaced automatically. Protected copies stay until deleted.</p>
+                <p className="dialog-help">Device and account each keep up to 20 copies or 20 MB. Protected copies are extra and stay until deleted.</p>
                 <div className="account-status recovery-status">
                   <span className={`sync-status ${statusClass}`} aria-live="polite">
                     <i aria-hidden="true" />
                     {statusLabel}
                   </span>
-                  <small>{statusNote}</small>
-                  {recoveryStorageUsage().damaged > 0 && <span className="cloud-error" role="alert">{recoveryStorageUsage().damaged} damaged copies kept separately. Other copies are available.</span>}
-                  <small>{formatRecoveryBytes(recoveryStorageUsage().bytes)} on this device</small>
+                  <small>{copies.length - protectedCount} rotating · {protectedCount} protected · {formatRecoveryBytes(usage.bytes)} on device</small>
+                  {!cloudUser && <small>Sign in to sync across devices.</small>}
+                  {statusClass === 'synced' && copies.some(c => locationLabel(c) === 'Device only') &&
+                    <small>Device-only copies stay on this phone.</small>}
+                  {statusClass === 'error' && <small>New copies stay on this device until sync resumes.</small>}
+                  {usage.damaged > 0 && <span className="cloud-error" role="alert">
+                    {usage.damaged} unreadable {usage.damaged === 1 ? 'copy' : 'copies'} kept separately on this device.
+                  </span>}
                   {recoveryLocalError && (
                     <span className="cloud-error" role="alert">{recoveryStorageUsage().issue === 'full'
                       ? 'Recovery storage is full. Export important copies, then delete copies you no longer need.'
                       : 'Recovery storage is unavailable. Close other app tabs and reopen the app. Existing copies have been kept.'}</span>
                   )}
-                  {recoveryError && !recoveryLocalError && (
+                  {recoveryIssues.length > 0 && statusClass === 'error' ? (
+                    <details className="recovery-issues">
+                      <summary tabIndex={0}>{recoveryIssues.length} account {recoveryIssues.length === 1 ? 'copy needs' : 'copies need'} verification</summary>
+                      {recoveryIssues.map(({ copy, problem }) => (
+                        <small key={copy.id}>
+                          {Number.isFinite(new Date(copy.createdAt).getTime()) ? formatAbsolute(copy.createdAt, true) : 'Unknown date'} · {
+                            problem === 'missing' ? 'Copy unavailable' : problem === 'changed' ? 'Changed during sync'
+                              : problem === 'conflict' ? 'Device and account differ' : 'Contents could not be verified'}
+                        </small>
+                      ))}
+                      <small>Account copies were left unchanged.</small>
+                    </details>
+                  ) : recoveryError && !recoveryLocalError && (
                     <span className="cloud-error" role="alert">{recoveryError}</span>
+                  )}
+                  {statusClass === 'error' && (
+                    <button className="choice" type="button" onClick={() => void syncRecoveryCopies()}>Retry sync</button>
                   )}
                 </div>
                 {recoveryMessage && <p className="dialog-help recovery-message" role="status">{recoveryMessage}</p>}
@@ -5148,7 +5205,7 @@ function App() {
                     <Icon name="plus" size={18} />
                     <span>Create copy now</span>
                   </button>
-                  {recoveryStore.copies.map((copy) => (
+                  {copies.filter(c => showOlderCopies || !older.has(c)).map((copy) => (
                     <button
                       className="choice recovery-choice"
                       type="button"
@@ -5158,18 +5215,27 @@ function App() {
                       <span className="recovery-choice-main">
                         <strong>{recoveryReasonLabel(copy.reason)}</strong>
                         <span className="recovery-choice-meta">
-                          <small>{formatAbsolute(copy.createdAt)}{cloudUser && !copy.owner ? ' · Device only' : ''}</small>
-                          {isProtectedRecoveryCopy(copy) ? <em>Protected</em> : <small>Replaced automatically</small>}
+                          <small>{formatAbsolute(copy.createdAt, repeated.has(Math.floor(copy.createdAt / 60000)))}</small>
+                        </span>
+                        <span className="recovery-choice-flags">
+                          <small>{locationLabel(copy)}</small>
+                          {isProtectedRecoveryCopy(copy) ? <em>{onlyProtectedHere(copy) ? 'Protected here' : 'Protected'}</em> : <small>Replaced automatically</small>}
                         </span>
                       </span>
                       <Icon name="forward" size={18} />
                     </button>
                   ))}
+                  {older.size > 0 && (
+                    <button type="button" className="choice" aria-expanded={showOlderCopies}
+                      onClick={() => setShowOlderCopies(expanded => !expanded)}>
+                      {showOlderCopies ? 'Hide older protected copies' : `Older protected copies (${older.size})`}
+                    </button>
+                  )}
                 </div>
                 {recoveryStore.copies.length === 0 && (
                   <p className="dialog-help recovery-empty">No recovery copies yet.</p>
                 )}
-                <button className="choice-cancel" type="button" onClick={() => setRecoveryDialog(null)}>
+                <button className="choice-cancel" type="button" onClick={() => { setShowOlderCopies(false); setRecoveryDialog(null) }}>
                   Close
                 </button>
               </Dialog>
@@ -5188,7 +5254,7 @@ function App() {
             )
           }
 
-          const copyData = normalizeData(copy.data)
+          const copyData = normalizeData(recoveryBackupData(copy))
           const historyCount = copyData.sessions.length
           const programCount = copyData.programs.length
           const alreadyCurrent = recoveryCopyIsCurrent(copy)
@@ -5196,9 +5262,10 @@ function App() {
             <Dialog title="Recovery copy">
               <div className="recovery-detail">
                 <strong>{recoveryReasonLabel(copy.reason)}</strong>
-                <span>{formatAbsolute(copy.createdAt)}</span>
+                <span>{formatAbsolute(copy.createdAt, true)} · {locationLabel(copy)}</span>
                 <small>
-                  {isProtectedRecoveryCopy(copy) ? 'Protected until deleted' : 'Replaced automatically'}
+                  {onlyProtectedHere(copy) ? 'Protected on this device. The account copy rotates automatically.'
+                    : isProtectedRecoveryCopy(copy) ? 'Protected until deleted' : 'Replaced automatically'}
                 </small>
                 <small>
                   {programCount} {programCount === 1 ? 'program' : 'programs'} · {historyCount}{' '}
@@ -5206,10 +5273,12 @@ function App() {
                 </small>
               </div>
               <p className="dialog-help">Current data is saved before restoring.</p>
-              {!copy.owner && cloudUser && syncReadyRef.current && (
+              {!copy.owner && cloudUser && syncReadyRef.current && (confirmedCopies.get(copy.id) !== copy.hash || onlyProtectedHere(copy)) && (
                 <button className="choice" type="button" onClick={async () => {
                   const account = cloudUser.id
-                  const owned = { ...copy, id: createId(), owner: account, retention: 'protected' as const }
+                  const owned = { ...createRecoverySnapshot(recoveryBackupData(copy), copy.reason, {
+                    id: createId(), now: Date.now(), retention: 'protected',
+                  }), owner: account }
                   const saved = await applyRecoveryStore(current => cloudUserRef.current?.id === account
                     ? addRecoverySnapshot(current, owned).store : current, true)
                   setRecoveryMessage(saved ? 'Copy added to account backups on this device.' : 'Could not save an account copy.')
@@ -5228,7 +5297,7 @@ function App() {
                   <Icon name="plus" size={18} /><span>Keep this copy</span>
                 </button>
               )}
-              <button className="choice" type="button" disabled={backupBusy !== null} onClick={() => void exportData(copy.data)}>
+              <button className="choice" type="button" disabled={backupBusy !== null} onClick={() => void exportData(recoveryBackupData(copy))}>
                 <Icon name="download" size={18} /><span>Export this copy</span>
               </button>
               {recoveryMessage && <p className="dialog-help" role="status">{recoveryMessage}</p>}
@@ -5316,7 +5385,7 @@ function App() {
             {syncStatus === 'error' && syncError && <span className="cloud-error">{syncError}</span>}
             {cloudActionError && <span className="cloud-error" role="alert">{cloudActionError}</span>}
             {recoveryLocalError && <small>{syncStatus === 'synced' ? 'Workouts synced. Device recovery storage needs attention.' : 'Device recovery storage needs attention.'}</small>}
-            {recoveryError && <span className="cloud-error" role="alert">{recoveryError}</span>}
+            {recoveryError && <span className="cloud-error" role="alert">{recoverySyncStatus === 'error' && 'Recovery copies · '}{recoveryError}</span>}
             {accountRepair && <button className="choice" type="button" onClick={() => {
               const damaged = accountRepair
               const id = cloudUser.id
@@ -5343,7 +5412,7 @@ function App() {
               <Icon name="cloud" size={18} />
               <span>Sync</span>
             </button>
-            {recoveryLocalError && (
+            {(recoveryLocalError || recoverySyncStatus === 'error') && (
               <button className="choice" type="button" onClick={() => {
                 setAccountDialogOpen(false)
                 setRecoveryDialog({ mode: 'list' })

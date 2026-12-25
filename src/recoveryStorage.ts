@@ -21,7 +21,17 @@ const unreadable = new Set<string>()
 let loading: Promise<void> = Promise.resolve()
 export function recoveryReady() { return loading }
 export function getInitializedRecoveryStore() { return currentStore }
-export function quarantinedIds() { return unreadable }
+// An intact server copy can repair an unreadable local payload only when the separately
+// stored metadata identifies that same account and snapshot. Never infer ownership.
+export function canRepairRecoveryRecord(copy: RecoverySnapshot) {
+  if (!unreadable.has(copy.id)) return true
+  try {
+    const original = JSON.parse(records.get(copy.id)!.signature)
+    return Boolean(copy.owner) && Array.isArray(original) && original[0] === copy.id &&
+      original[1] === copy.createdAt && original[2] === copy.reason && original[3] === copy.hash &&
+      original[5] === copy.owner && (original[4] !== 'protected' || copy.retention === 'protected')
+  } catch { return false }
+}
 let issue: 'full' | 'unavailable' | null = null
 
 function recordIssue(error: unknown) {
@@ -62,16 +72,23 @@ function commit(transaction: IDBTransaction) {
 async function writeStore(store: RecoveryStore, clearLegacy = false) {
   const nextRecords = new Map<string, StoredCopy>()
   const changed: StoredCopy[] = []
+  const repairing: StoredCopy[] = []
+  for (const id of unreadable) {
+    const original = records.get(id)
+    if (original) nextRecords.set(id, original)
+  }
   // Compress before opening the transaction: awaiting inside it can close it.
   for (const copy of store.copies) {
-    if (unreadable.has(copy.id)) throw new Error('A damaged copy must be recovered first.')
+    if (!canRepairRecoveryRecord(copy)) throw new Error('A damaged copy must be recovered first.')
     const existing = records.get(copy.id)
-    const record = existing && existing.signature === signature(copy) ? existing : await encode(copy)
+    const damagedRecord = unreadable.has(copy.id)
+    if (damagedRecord && existing) repairing.push(existing)
+    const record = !damagedRecord && existing && existing.signature === signature(copy) ? existing : await encode(copy)
     nextRecords.set(copy.id, record)
     if (record !== existing) changed.push(record)
   }
   const deleted = [...records.keys()].filter(id => !nextRecords.has(id) && !unreadable.has(id))
-  const deletedIds = JSON.stringify([store.deletedIds, store.pendingDeletes ?? {}])
+  const deletedIds = JSON.stringify([store.deletedIds, store.pendingDeletes ?? {}, store.removedProofs ?? {}])
   if (!clearLegacy && !changed.length && !deleted.length && deletedIds === lastDeletedIds) return
   const transaction = database!.transaction(clearLegacy ? [COPIES, META, LEGACY_STORE] : [COPIES, META], 'readwrite', { durability: 'strict' })
   const completed = commit(transaction)
@@ -81,10 +98,13 @@ async function writeStore(store: RecoveryStore, clearLegacy = false) {
     previous.onsuccess = () => {
       if ((previous.result ?? 0) !== storeRevision) { transaction.abort(); return }
       const copies = transaction.objectStore(COPIES)
+      // Preserve the original bytes in the very same transaction as the replacement.
+      for (const original of repairing) meta.add(original, ['unreadable', original.id, storeRevision])
       for (const id of deleted) copies.delete(id)
       for (const record of changed) copies.put(record)
       meta.put(store.deletedIds, 'deletedIds')
       meta.put(store.pendingDeletes ?? {}, 'pendingDeletes')
+      meta.put(store.removedProofs ?? {}, 'removedProofs')
       meta.put(storeRevision + 1, 'revision')
       if (clearLegacy) transaction.objectStore(LEGACY_STORE).delete('store')
     }
@@ -94,6 +114,10 @@ async function writeStore(store: RecoveryStore, clearLegacy = false) {
     throw error
   }
   await completed
+  for (const original of repairing) {
+    unreadable.delete(original.id)
+    damaged--
+  }
   storeRevision++
   records = nextRecords
   lastDeletedIds = deletedIds
@@ -137,6 +161,7 @@ export async function initializeRecoveryStorage(
     const copiesRequest = transaction.objectStore(COPIES).getAll()
     const deletedRequest = transaction.objectStore(META).get('deletedIds')
     const pending = transaction.objectStore(META).get('pendingDeletes')
+    const proofs = transaction.objectStore(META).get('removedProofs')
     const revision = transaction.objectStore(META).get('revision')
     const legacyRequest = transaction.objectStore(LEGACY_STORE).get('store')
     await completed
@@ -145,7 +170,7 @@ export async function initializeRecoveryStorage(
     const load = async () => {
       const copies: RecoverySnapshot[] = []
       const deletedIds = Array.isArray(deletedRequest.result) ? deletedRequest.result as string[] : []
-      lastDeletedIds = JSON.stringify([deletedIds, pending.result ?? {}])
+      lastDeletedIds = JSON.stringify([deletedIds, pending.result ?? {}, proofs.result ?? {}])
       // A broken payload must never prevent access to the other copies. Leave its bytes in place.
       const values = [...records.values()]
       for (let i = 0; i < values.length; i += 4) {
@@ -180,7 +205,7 @@ export async function initializeRecoveryStorage(
       }
       const clearOld = addLegacy(legacyRequest.result)
       const clearLocal = addLegacy(original)
-      currentStore = { ...merge(copies, deletedIds), pendingDeletes: pending.result ?? {} }
+      currentStore = { ...merge(copies, deletedIds), pendingDeletes: pending.result ?? {}, removedProofs: proofs.result ?? {} }
       await writeStore(currentStore, clearOld && legacyRequest.result != null)
       if (clearLocal && original !== null && getStored(LEGACY_RECOVERY_KEY) === original) removeStored(LEGACY_RECOVERY_KEY)
       initialRaw = null

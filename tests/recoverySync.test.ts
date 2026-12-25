@@ -1,11 +1,85 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createRecoverySnapshot, isRecoverySnapshot } from '../src/recovery.ts'
-import { missingRecoveryIds, pendingRecoveryUploads, preserveBeforeCloudReplacement } from '../src/recoverySync.ts'
+import {
+  checkRecoveryIndex, missingRecoveryIds, pendingRecoveryUploads, preserveBeforeCloudReplacement, removedCopyProof,
+} from '../src/recoverySync.ts'
 import { timedCloudFetch } from '../src/cloudRequests.ts'
 
 const snapshot = createRecoverySnapshot({ sessions: [{ id: 'workout' }] }, 'before-cloud-replace', { id: 'backup', now: 1 })
 const isValidSnapshot = (value: unknown) => isRecoverySnapshot(value, () => true)
+
+test('a recovery payload must still match its index before an upload, pin or deletion', async () => {
+  const updated = createRecoverySnapshot({ sessions: [] }, snapshot.reason, { id: snapshot.id, now: 1 })
+  const inspect = (data: unknown[]) => checkRecoveryIndex({
+    owner: 'A', archive: [], index: [snapshot], deleted: [], pending: [],
+    read: async () => data, validate: () => true,
+  })
+  for (const payload of [[], [updated], [{ ...snapshot, createdAt: 2 }], [{ ...snapshot, reason: 'manual' }]]) {
+    const result = await inspect(payload)
+    assert.equal(result.issues.length, 1)
+    assert.equal(result.confirmed.size, 0)
+    assert.equal(result.remote.length, 0)
+  }
+  const ok = await inspect([snapshot])
+  assert.equal(ok.remote[0].owner, 'A')
+  assert.equal(ok.issues.length, 0)
+})
+
+test('matching device copies stay private and foreign account copies cannot verify a remote ID', async () => {
+  const check = (owner?: string) => checkRecoveryIndex({
+    owner: 'A', archive: [{ ...snapshot, owner }], index: [snapshot], deleted: [], pending: [],
+    read: async ids => ids.length ? [snapshot] : [], validate: () => true,
+  })
+  const match = await check()
+  assert.equal(match.remote.length, 0)
+  assert.equal(match.confirmed.get(snapshot.id), snapshot.hash)
+  assert.equal(match.issues.length, 0)
+  const mismatch = await check('B')
+  assert.equal(mismatch.remote.length, 0)
+  assert.equal(mismatch.confirmed.size, 0)
+  assert.equal(mismatch.issues.length, 1)
+})
+
+test('verification after local removal is limited to the exact original account and contents', async () => {
+  const original = { ...snapshot, hash: snapshot.hash.slice(3) }
+  const removedProofs = { [original.id]: await removedCopyProof('A', original, original.data) }
+  const read = (owner: string, data: unknown) => checkRecoveryIndex({
+    owner, index: [original], archive: [], pending: [], deleted: [], removedProofs,
+    validate: () => true, read: async () => [{ ...original, data }],
+  })
+  const same = await read('A', original.data)
+  assert.equal(same.remote.length, 0)
+  assert.equal(same.issues.length, 0)
+  assert.equal((await read('A', { sessions: [] })).issues.length, 1)
+  const other = await read('B', original.data)
+  assert.equal(other.remote.length, 1)
+  assert.equal(other.remote[0].owner, 'B')
+})
+
+test('a pending deletion cannot remove a new payload under the same ID or someone else’s copy', async () => {
+  const removedProofs = { [snapshot.id]: await removedCopyProof('A', snapshot, snapshot.data) }
+  const check = (payload: typeof snapshot, meta = snapshot) => checkRecoveryIndex({
+    owner: 'A', archive: [], index: [meta], deleted: [], pending: [snapshot.id], removedProofs,
+    validate: () => true, read: async () => [payload],
+  })
+  const replacement = createRecoverySnapshot({ sessions: [] }, snapshot.reason, { id: snapshot.id, now: 1 })
+  assert.equal((await check(replacement, replacement)).issues.length, 1)
+  assert.equal((await check({ ...snapshot, owner: 'B' })).issues.length, 1)
+  assert.equal((await check({ ...snapshot, retention: 'protected' })).issues.length, 1)
+  assert.equal((await check(snapshot)).issues.length, 0)
+})
+
+test('a completed portable upload followed by an interrupted local save reconciles without reupload', async () => {
+  const original = { ...snapshot, owner: 'A', hash: snapshot.hash.slice(3) }
+  const result = await checkRecoveryIndex({
+    owner: 'A', index: [snapshot], archive: [original], pending: [], deleted: [],
+    validate: () => true, read: async () => [snapshot],
+  })
+  assert.deepEqual(result.issues, [])
+  assert.equal(result.remote[0].hash, snapshot.hash)
+  assert.deepEqual(pendingRecoveryUploads(result.remote, [snapshot]), [])
+})
 
 test('unchanged backup payloads do not download or upload again; pins still propagate', () => {
   assert.deepEqual(missingRecoveryIds([snapshot], [snapshot], []), [])
