@@ -1,0 +1,14 @@
+{
+  "name": "fitness-hub-keepalive",
+  "main": "worker.ts",
+  "compatibility_date": "2026-12-29",
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": {
+    "crons": ["47 2,8,14,20 * * *"]
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  }
+}

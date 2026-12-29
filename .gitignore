@@ -14,6 +14,9 @@ playwright-report
 test-results
 *.local
 .private/
+.wrangler/
+.dev.vars
+.dev.vars.*
 
 # Local credentials and machine config
 .env
