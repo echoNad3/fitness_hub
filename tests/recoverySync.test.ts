@@ -55,6 +55,9 @@ test('verification after local removal is limited to the exact original account 
   const other = await read('B', original.data)
   assert.equal(other.remote.length, 1)
   assert.equal(other.remote[0].owner, 'B')
+  removedProofs[original.id] = await removedCopyProof('A', original, original.data, true)
+  assert.deepEqual((await read('A', original.data)).issues, [])
+  assert.equal((await read('A', { sessions: [] })).issues.length, 1)
 })
 
 test('a pending deletion cannot remove a new payload under the same ID or someone else’s copy', async () => {
@@ -67,7 +70,20 @@ test('a pending deletion cannot remove a new payload under the same ID or someon
   assert.equal((await check(replacement, replacement)).issues.length, 1)
   assert.equal((await check({ ...snapshot, owner: 'B' })).issues.length, 1)
   assert.equal((await check({ ...snapshot, retention: 'protected' })).issues.length, 1)
-  assert.equal((await check(snapshot)).issues.length, 0)
+  const pinned = { ...snapshot, retention: 'protected' as const }
+  assert.equal((await check(pinned, pinned)).issues.length, 1)
+  const eligible = await check(snapshot)
+  assert.equal(eligible.issues.length, 0)
+  assert.deepEqual(eligible.deletions, [{ id: snapshot.id, expected: snapshot }])
+})
+
+test('a missing copy requires a still-absent check unless its deletion was already recorded', async () => {
+  const check = (deleted: string[]) => checkRecoveryIndex({
+    owner: 'A', archive: [], index: [], pending: [snapshot.id], deleted,
+    validate: () => true, read: async () => [],
+  })
+  assert.deepEqual((await check([])).deletions, [{ id: snapshot.id, expected: null }])
+  assert.deepEqual((await check([snapshot.id])).deletions, [])
 })
 
 test('a completed portable upload followed by an interrupted local save reconciles without reupload', async () => {
@@ -79,6 +95,14 @@ test('a completed portable upload followed by an interrupted local save reconcil
   assert.deepEqual(result.issues, [])
   assert.equal(result.remote[0].hash, snapshot.hash)
   assert.deepEqual(pendingRecoveryUploads(result.remote, [snapshot]), [])
+})
+
+test('a pending ID without a matching removal proof cannot authorize deletion of a valid account row', async () => {
+  const result = await checkRecoveryIndex({
+    owner: 'A', archive: [], index: [snapshot], pending: [snapshot.id], deleted: [],
+    validate: () => true, read: async () => [snapshot],
+  })
+  assert.deepEqual(result.issues, [{ copy: snapshot, problem: 'unverified' }])
 })
 
 test('unchanged backup payloads do not download or upload again; pins still propagate', () => {

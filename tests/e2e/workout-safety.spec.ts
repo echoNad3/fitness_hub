@@ -28,6 +28,27 @@ async function start(page: Page) {
   await expect(button(page, 'Edit workout')).toBeVisible()
 }
 
+test('large text fits inside the idle rest button on a narrow phone', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.addStyleTag({ content: 'html { font-size: 150% !important }' })
+  await start(page)
+  await page.locator('.ws-item-head').last().click()
+  const timer = button(page, /Rest timer Start/)
+  await expect(timer).toBeInViewport({ ratio: 1 })
+  const fits = await timer.evaluate(el => {
+    const bounds = el.getBoundingClientRect()
+    return Array.from(el.children).every(child => {
+      const label = child.getBoundingClientRect()
+      return label.top >= bounds.top && label.bottom <= bounds.bottom &&
+        label.left >= bounds.left && label.right <= bounds.right
+    })
+  })
+  expect(fits).toBe(true)
+  await timer.click()
+  await expect(button(page, 'Stop')).toBeInViewport({ ratio: 1 })
+})
+
 test('the rest bar animates without layout and resumes at the right time after visiting Progress', async ({ page }) => {
   await start(page)
   const now = new Date()
@@ -106,6 +127,28 @@ async function endEarly(page: Page) {
   await button(page, 'Home').click()
 }
 
+test('ending early after the clock moves backwards keeps the result without inventing a duration', async ({ page }) => {
+  await start(page)
+  await button(page, 'Failed').click()
+  const [session] = (await read(page)).sessions
+  await page.clock.setFixedTime(new Date(session.createdAt - 300_000))
+  await page.reload()
+  await button(page, /Resume workout/).click()
+  await button(page, 'End workout early').click()
+  await button(page, 'End workout').click()
+  await expect(button(page, 'Edit duration')).toHaveText('Set duration')
+  await button(page, 'Home').click()
+  await page.reload()
+  await expect(button(page, /Start workout/)).toBeVisible()
+  expect((await read(page)).sessions).toMatchObject([{
+    id: session.id, createdAt: session.createdAt, finishedAt: session.createdAt + 1, endedEarly: true,
+    groupEntries: session.groupEntries,
+  }])
+  await page.clock.setFixedTime(new Date(session.createdAt + 300_000))
+  await button(page, /Progress Stats/).click()
+  await expect(page.locator('.hist-stat strong').last()).toHaveText('—')
+})
+
 test('only recorded results count, and an empty workout can be discarded', async ({ page }) => {
   await start(page)
   const active = page.locator('.ws-item.open')
@@ -178,6 +221,7 @@ test('replacing a lift starts its own history and blank exercise drafts cannot b
   await endEarly(page)
   await button(page, /Progress Stats/).click()
   await expect(page.locator('.progress-row')).toHaveCount(2)
+  await expect(page.locator('.progress-row small')).toHaveCount(0)
   await expect(button(page, /Machine chest press/)).toHaveAccessibleName(/0 kg · Done/)
   await button(page, /Incline Dumbbell Press/).click()
   await page.locator('.progress-latest-attempt').click()
@@ -563,6 +607,57 @@ async function seedPresses(page: Page, days: number[]) {
   await page.reload()
   await expect(button(page, /History .*workout/)).toBeVisible()
 }
+
+test('History flags a future workout on the card and menu and still opens the record', async ({ page }) => {
+  await seedPresses(page, [1, -1])
+  await button(page, /History 2 workouts/).click()
+  const future = page.locator('#hist-press-1')
+  await expect(future.locator('.hist-ago')).toHaveText('Future date')
+  await expect(page.locator('#hist-press-0 .hist-ago')).not.toHaveText('Future date')
+  await future.locator('button').click()
+  await expect(page.locator('.dialog-session-meta small')).toHaveText('Future date')
+  await button(page, 'View workout').click()
+  await expect(page.locator('.ws-item.open')).toContainText('90 kg')
+})
+
+test('Progress distinguishes an identically named replacement from its retired lift', async ({ page }) => {
+  await seedPresses(page, [1])
+  await button(page, /Start workout/).click()
+  await button(page, 'Workout A').click()
+  await button(page, 'Edit workout').click()
+  await button(page, 'Replace exercise').click()
+  await button(page, 'Replace').click()
+  const active = page.locator('.ws-item.open')
+  await active.getByRole('textbox', { name: 'Name' }).fill('Incline Dumbbell Press')
+  await button(page, 'Save changes').click()
+  await active.getByRole('button', { name: 'Done', exact: true }).click()
+  await endEarly(page)
+  await button(page, /Progress Stats/).click()
+  await expect(page.locator('.progress-row small')).toHaveText(['Workout A', 'Workout A · Retired'])
+  await button(page, /Incline Dumbbell Press .*Retired/).click()
+  await expect(page.locator('.progress-latest-main')).toContainText('32.25 kg')
+})
+
+test('changing the Progress period keeps a visible selection and forgets a filtered one', async ({ page }) => {
+  await seedPresses(page, [1, 21, 140])
+  await button(page, /Progress Stats/).click()
+  await button(page, /Incline Dumbbell Press/).click()
+  await button(page, 'Last 3 months').click()
+  const oldest = page.locator('.progress-point').first()
+  const row = page.locator('.progress-latest-main')
+  await oldest.click()
+  await expect(row).toContainText('31.25 kg')
+  await page.getByText('View other attempts').click()
+  await button(page, 'Last 6 months').click()
+  await expect(row).toContainText('31.25 kg')
+  await expect(page.locator('.progress-attempts')).not.toHaveAttribute('open', '')
+  await oldest.click()
+  await expect(row).toContainText('30.25 kg')
+  await button(page, 'Last 3 months').click()
+  await expect(row).toContainText('32.25 kg')
+  await button(page, 'Last 6 months').click()
+  await expect(row).toContainText('32.25 kg')
+})
 
 test('a future record cannot supply the weight for a previous failed attempt', async ({ page }) => {
   await seedPresses(page, [1, -1])

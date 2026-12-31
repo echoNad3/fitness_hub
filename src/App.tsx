@@ -1,5 +1,7 @@
 ﻿import { cloneWorkoutData, parseWeight, scrollBehavior } from './workoutValues'
 import { CloudWriteConflictError } from './cloudWrite'
+import { syncTransport } from './cloudRequests'
+import { AccountStatus, RetryNotice } from './AccountStatus'
 import { canonicalRecoveryJson } from './recovery'
 import { preserveDamagedAccount, watchWorkoutStorage, workoutOwner, workoutTimestamp, staleWorkoutTab, waitForWorkoutWrites, flagDamagedWorkout } from './workoutStorage'
 import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -23,7 +25,6 @@ import {
   loadCloudRecoverySnapshots,
   loadCloudState,
   saveCloudRecoverySnapshots,
-  saveCloudRecoveryDeletedIds,
   saveCloudState,
   supabase,
   type CloudState,
@@ -35,6 +36,7 @@ import {
   isMeaningfulChange,
   nextLocalTimestamp,
   parseCloudTimestamp,
+  syncFailureCategory,
 } from './cloudSync'
 import {
   clampRestValue,
@@ -48,14 +50,16 @@ import {
   recordedWorkoutDurationMilliseconds,
   WORKOUT_DURATION_STEP_SECONDS,
   workoutDurationSeconds,
+  workoutFinishTime,
 } from './domain'
 import { isRecord, isValidBackup, isValidTemplates, recoverValidSessions, repairTemplateLinks } from './dataValidation'
 import { Capacitor } from '@capacitor/core'
 import { App as CapacitorApp } from '@capacitor/app'
 import { cancelRestNotification, scheduleRestNotification } from './restNotifications'
 import { fetchLatestApk, readCachedLatestApk, type LatestApk } from './apkVersion'
-import { AppUpdater, type AppUpdateState } from './appUpdater'
-import { isDownloadedBuildInstallable, nextDisplayedDownloadProgress } from './appUpdateLogic'
+import { APK_DOWNLOAD_URL } from './appUpdater'
+import { useAndroidUpdate } from './useAndroidUpdate'
+import { nextDisplayedDownloadProgress } from './appUpdateLogic'
 import { formatTimerDuration, formatWorkoutDuration } from './timeFormat'
 import { getStored, removeStored, setStored } from './storage'
 import { haptics } from './haptics'
@@ -242,10 +246,6 @@ type CloudUser = {
 type SyncStatus = 'idle' | 'checking' | 'syncing' | 'synced' | 'error' | 'conflict'
 type RecoverySyncStatus = 'device-only' | 'syncing' | 'synced' | 'error'
 type RecoveryDialog = { mode: 'list' } | { mode: 'details'; id: string }
-type AppUpdateUiState =
-  | AppUpdateState
-  | { status: 'checking' | 'unsupported'; progress: number; detail?: string; build?: number }
-
 
 // The account this device last synced with. Lets us tell a continuation (same account → auto
 // last-write-wins) from a first sign-in to an account that already has data while this device holds
@@ -257,7 +257,6 @@ const LAST_SYNCED_KEY = 'fitness-hub-v1-last-synced'
 const REST_TIMER_KEY = 'fitness-hub-rest-timer'
 // Where password-reset emails send the user to set a new password (the live web app).
 const PUBLIC_APP_URL = 'https://echonad3.github.io/fitness_hub/'
-const APK_DOWNLOAD_URL = 'https://github.com/echoNad3/fitness_hub/releases/latest/download/app-debug.apk'
 const SYNC_DEBOUNCE_MS = 900
 const RECENT_RECOVERY_COUNT = 20
 const DEFAULT_REST_SECONDS = 90
@@ -793,6 +792,28 @@ function DurationEditor({
   )
 }
 
+function DownloadProgress({ progress }: { progress: number }) {
+  const [displayed, setDisplayed] = useState(0)
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setDisplayed(current => {
+        const next = nextDisplayedDownloadProgress(current, progress)
+        if (next >= progress) window.clearInterval(timer)
+        return next
+      })
+    }, 40)
+    return () => window.clearInterval(timer)
+  }, [progress])
+  return (
+    <div className="update-progress" role="status" aria-label={`Downloading ${displayed}%`}>
+      <span>Downloading <strong>{displayed}%</strong></span>
+      <div className="update-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={displayed}>
+        <i style={{ transform: `scaleX(${displayed / 100})` }} />
+      </div>
+    </div>
+  )
+}
+
 function App() {
   const [committed, setCommitted] = useState<AppData>(loadData)
   const [draft, setDraft] = useState<AppData | null>(null)
@@ -826,7 +847,7 @@ function App() {
   const [editDirty, setEditDirty] = useState(false)
   const [cloudUser, setCloudUser] = useState<CloudUser | null>(null)
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle')
-  const [syncConflict, setSyncConflict] = useState<{ remote: CloudState; remoteUpdatedAt: number; local: AppData; localUpdatedAt: number; userId: string } | null>(null)
+  const [syncConflict, setSyncConflict] = useState<{ remote: CloudState | null; remoteUpdatedAt: number | null; local: AppData; localUpdatedAt: number; userId: string } | null>(null)
   const choiceRef = useRef<{ conflict: NonNullable<typeof syncConflict>; keep: 'device' | 'account' } | null>(null)
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string
@@ -848,6 +869,9 @@ function App() {
   }, [screen.name])
   const [durationDialog, setDurationDialog] = useState<DurationDialog | null>(null)
   const [syncError, setSyncError] = useState('')
+  const [lastFailure, setLastFailure] = useState('')
+  const [retryAt, setRetryAt] = useState(0)
+  const [phoneSaving, setPhoneSaving] = useState(true)
   const [syncAttempt, setSyncAttempt] = useState(0)
   const [cloudActionBusy, setCloudActionBusy] = useState(false)
   const [cloudActionError, setCloudActionError] = useState('')
@@ -904,8 +928,8 @@ function App() {
   const accountGeneration = useRef(0)
   const [accountRepair, setAccountRepair] = useState<CloudState | null>(null)
   const [latestApk, setLatestApk] = useState<LatestApk | null>(readCachedLatestApk)
-  const [appUpdateState, setAppUpdateState] = useState<AppUpdateUiState>({ status: 'checking', progress: 0 })
-  const [displayedDownloadProgress, setDisplayedDownloadProgress] = useState(0)
+  const [releaseChecked, setReleaseChecked] = useState(false)
+  const [recheckingRelease, setRecheckingRelease] = useState(false)
   // The build number of the installed APK (native only; CI stamps it into versionCode). Null on the
   // web and on APKs older than the stamping change — those can't tell which build they are.
   const [installedBuild, setInstalledBuild] = useState<number | null>(null)
@@ -925,8 +949,6 @@ function App() {
   const scrollTimer = useRef<number | null>(null)
   const sessionScreen = useRef<HTMLElement>(null)
   const pulseTimer = useRef<number | null>(null)
-  const downloadStartedAtRef = useRef<number | null>(null)
-  const downloadReadyTimerRef = useRef<number | null>(null)
   const restAlertStartedRef = useRef(false)
   const restAlarmActionRef = useRef(0)
   const restAlarmQueueRef = useRef<Promise<void>>(Promise.resolve())
@@ -935,6 +957,8 @@ function App() {
   const restDurationRef = useRef(restDuration)
   restDurationRef.current = restDuration
   const syncTimer = useRef<number | null>(null)
+  const syncInProgress = useRef(false)
+  const editDuringSync = useRef(false)
   const recoverySyncTimer = useRef<number | null>(null)
   const recoverySyncRunningRef = useRef(false)
   const recoveryWriteQueueRef = useRef<Promise<unknown>>(Promise.resolve())
@@ -994,9 +1018,12 @@ function App() {
   const syncReadyRef = useRef(false)
   // On an offline cold start the first account read can fail. Preserve an
   // existing association for that same signed-in user, never assign a new one.
-  const ownerForEdit = () => {
+  const ownerForEdit = (reset = false) => {
     const userId = cloudUserRef.current?.id
-    return userId && (syncReadyRef.current || workoutBelongsTo(userId)) ? userId : null
+    if (userId && (syncReadyRef.current || workoutBelongsTo(userId))) return userId
+    // Editing a signed-out workout must not erase the previous owner's identity.
+    // A deliberate signed-out reset starts a fresh, unassigned history.
+    return reset ? null : localWorkoutOwner()
   }
   const queueCloudPushRef = useRef<() => void>(() => undefined)
   const queueRecoverySyncRef = useRef<() => void>(() => undefined)
@@ -1010,7 +1037,7 @@ function App() {
   })
   const localUpdatedAtRef = useRef(initialSyncTimestamp)
 
-  const refreshVersionInfo = useCallback(async (force = false) => {
+  const refreshVersionInfo = useCallback(async (force = false, minimumBuild?: number) => {
     const now = Date.now()
     if (!force && now - versionCheckAtRef.current < 30_000) return
     versionCheckAtRef.current = now
@@ -1022,7 +1049,7 @@ function App() {
     const timeout = window.setTimeout(() => controller.abort(), 14_500)
     const aborted = new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
     const tasks: Promise<unknown>[] = [
-      fetchLatestApk(signal)
+      fetchLatestApk(signal, minimumBuild)
         .then((latest) => {
           if (latest && !signal.aborted) setLatestApk(latest)
         })
@@ -1041,7 +1068,10 @@ function App() {
     }
 
     try { await Promise.race([Promise.all(tasks), aborted]) }
-    finally { window.clearTimeout(timeout) }
+    finally {
+      window.clearTimeout(timeout)
+      if (versionController.current === controller) setReleaseChecked(true)
+    }
   }, [])
 
   const refreshMainMenu = useCallback(async (animated: boolean) => {
@@ -1098,14 +1128,24 @@ function App() {
   queueCloudPushRef.current = () => {
     if (!cloudUserRef.current || !supabase || unsaved.current) return
     if (syncTimer.current !== null) window.clearTimeout(syncTimer.current)
+    if (syncTransport.resumeAt()) {
+      setRetryAt(syncTransport.resumeAt())
+      setSyncStatus('error')
+      setSyncError('Cloud busy.')
+      return
+    }
     setSyncStatus('syncing')
-    syncTimer.current = window.setTimeout(() => setSyncAttempt(n => n + 1), SYNC_DEBOUNCE_MS)
+    syncTimer.current = window.setTimeout(() => {
+      syncTimer.current = null
+      if (syncInProgress.current) editDuringSync.current = true
+      else setSyncAttempt(n => n + 1)
+    }, SYNC_DEBOUNCE_MS)
   }
 
   // Destructive actions only change the screen after IndexedDB's complete event.
   const commitReplacement = async (
     next: AppData, remoteTime?: number, guard: () => boolean = () => true,
-    repair = false,
+    repair = false, reset = false,
   ) => {
     if (commitLock.current || !guard()) return false
     const fail = (message: string) => {
@@ -1117,7 +1157,7 @@ function App() {
     commitLock.current = true
     try {
       const now = remoteTime ?? nextLocalTimestamp(localUpdatedAtRef.current, Date.now())
-      const owner = remoteTime !== undefined ? cloudUserRef.current?.id ?? null : ownerForEdit()
+      const owner = remoteTime !== undefined ? cloudUserRef.current?.id ?? null : ownerForEdit(reset)
       const ok = await persistWorkoutData(next, now, owner, guard, repair)
       if (!ok) {
         setStorageError(true)
@@ -1128,6 +1168,7 @@ function App() {
       committedRef.current = next
       setCommitted(next)
       unsaved.current = false
+      setPhoneSaving(false)
       setStorageError(false)
       if (remoteTime === undefined) queueCloudPushRef.current()
       return true
@@ -1189,7 +1230,8 @@ function App() {
     try {
       await preserveBeforeCloudReplacement({
         data: sourceData,
-        saveLocal: async () => await storeRecoveryCopy('before-cloud-replace', sourceData, accountCopy ? userId : undefined) !== 'error',
+        saveLocal: async () => await storeRecoveryCopy('before-cloud-replace', sourceData,
+          accountCopy ? userId : localWorkoutOwner() ?? undefined) !== 'error',
         saveCloud: async () => {
           if (cloudUserRef.current?.id !== userId) throw new Error('Account changed. Retry sync.')
           if (!accountCopy && (getStored(SYNCED_ACCOUNT_KEY) !== userId || (workoutOwner() !== undefined && workoutOwner() !== userId))) throw new Error('Save a local backup before switching accounts.')
@@ -1224,6 +1266,12 @@ function App() {
       setRecoverySyncStatus('device-only')
       return
     }
+    if (syncTransport.resumeAt()) {
+      setRetryAt(syncTransport.resumeAt())
+      setRecoverySyncStatus('error')
+      setRecoveryError('Cloud busy.')
+      return
+    }
     if (recoverySyncRunningRef.current) {
       recoverySyncQueuedRef.current = true
       return
@@ -1247,7 +1295,7 @@ function App() {
       const revision = recoveryRevisionRef.current
       const archive = recoveryStoreRef.current
       const pending = Object.entries(archive.pendingDeletes ?? {}).filter(([,owner]) => owner === user.id).map(([id]) => id)
-      const { local, remote, confirmed, issues } = await checkRecoveryIndex({
+      const { local, remote, confirmed, issues, deletions } = await checkRecoveryIndex({
         owner: user.id, archive: archive.copies, index: remoteIndex, pending, deleted: remoteDeletedIds,
         read: ids => loadCloudRecoverySnapshots(user.id, ids), validate: isValidBackup,
         canUse: canRepairRecoveryRecord, removedProofs: archive.removedProofs,
@@ -1264,6 +1312,7 @@ function App() {
       setProtectedInAccount(new Set(remoteIndex.filter(isProtectedRecoveryCopy).map(c => c.id)))
       if (issues.length) {
         setRecoverySyncStatus('error')
+        setLastFailure('Verification')
         setRecoveryError('Some account copies could not be verified. No account copies were changed.')
         return
       }
@@ -1282,9 +1331,7 @@ function App() {
         })) throw new Error('The account did not confirm every new copy. Retry sync.')
       }
       // Only explicit user deletions travel to the account. Server rotation has its own guard.
-      await saveCloudRecoveryDeletedIds(user.id, pending.filter(id => !remoteDeletedIds.includes(id)), stillCurrent)
-      if (changed()) return
-      await deleteCloudRecoverySnapshots(user.id, pending, stillCurrent)
+      await deleteCloudRecoverySnapshots(user.id, deletions, stillCurrent)
       if (changed()) return
       const uploaded = new Map(uploads.map(c => [c.id, c]))
       const accountCopies = merged.copies.map(c => uploaded.get(c.id) ?? c)
@@ -1306,6 +1353,8 @@ function App() {
       if (active()) {
         setRecoverySyncStatus('error')
         setRecoveryError(errorMessage(error))
+        setLastFailure(syncFailureCategory(errorMessage(error), 'Recovery'))
+        setRetryAt(syncTransport.resumeAt())
       }
     } finally {
       recoverySyncRunningRef.current = false
@@ -1462,57 +1511,6 @@ function App() {
     }
   }, [refreshMainMenu, screen.name])
 
-  useEffect(() => {
-    if (!apkDialogOpen || !Capacitor.isNativePlatform()) {
-      return
-    }
-    let active = true
-    let timer: number | undefined
-    const poll = async () => {
-      try {
-        const state = await AppUpdater.getStatus()
-        if (!active) return
-        applyAppUpdateState(state)
-        if (state.status === 'downloading') timer = window.setTimeout(poll, 180)
-      } catch {
-        if (active) setAppUpdateState({ status: 'unsupported', progress: 0 })
-      }
-    }
-    const resume = () => {
-      window.clearTimeout(timer)
-      if (document.visibilityState === 'visible') void poll()
-    }
-    timer = window.setTimeout(poll, appUpdateState.status === 'downloading' ? 180 : 0)
-    document.addEventListener('visibilitychange', resume)
-    return () => {
-      active = false
-      window.clearTimeout(timer)
-      document.removeEventListener('visibilitychange', resume)
-    }
-  }, [apkDialogOpen, appUpdateState.status])
-
-  useEffect(() => {
-    if (appUpdateState.status === 'ready') {
-      setDisplayedDownloadProgress(100)
-      return
-    }
-    if (appUpdateState.status !== 'downloading') {
-      return
-    }
-
-    const target = Math.min(100, Math.max(0, appUpdateState.progress))
-    const intervalId = window.setInterval(() => {
-      setDisplayedDownloadProgress((current) => {
-        if (current >= target) {
-          window.clearInterval(intervalId)
-          return current
-        }
-        return nextDisplayedDownloadProgress(current, target)
-      })
-    }, 40)
-    return () => window.clearInterval(intervalId)
-  }, [appUpdateState.progress, appUpdateState.status])
-
   useEffect(() => watchWorkoutStorage(() => {
     syncReadyRef.current = false
     setStorageError(true)
@@ -1525,6 +1523,7 @@ function App() {
     const saved = await persistWorkoutData(payload, localUpdatedAtRef.current, ownerForEdit())
     if (committedRef.current !== payload) return
     setStorageError(!saved)
+    setPhoneSaving(false)
     unsaved.current = !saved
     if (saved) queueCloudPushRef.current()
   }
@@ -1537,9 +1536,10 @@ function App() {
     if (changed) {
       localUpdatedAtRef.current = nextLocalTimestamp(localUpdatedAtRef.current, Date.now())
       unsaved.current = true
+      setPhoneSaving(true)
     }
     const updatedAt = localUpdatedAtRef.current
-    const owner = changed ? ownerForEdit() : workoutOwner()
+    const owner = changed ? ownerForEdit() : localWorkoutOwner()
     void persistWorkoutData(committed, updatedAt, owner).then(saved => {
       if (previous && saved && changed && previous.sessions !== committed.sessions) {
         const closed = new Set(previous.sessions.filter(s => s.finishedAt !== undefined).map(s => s.id))
@@ -1549,6 +1549,7 @@ function App() {
         }
       }
       if (committedRef.current !== committed) return
+      setPhoneSaving(false)
       setStorageError(!saved)
       if (!saved) {
         if (previous) { unsaved.current = true; setSyncStatus('error'); setSyncError('Save failed on this device. Retry before syncing.') }
@@ -1584,6 +1585,15 @@ function App() {
       if (!active) return
       if (cloudUserRef.current?.id !== user?.id) {
         accountGeneration.current++
+        if (syncTimer.current !== null) window.clearTimeout(syncTimer.current)
+        if (recoverySyncTimer.current !== null) window.clearTimeout(recoverySyncTimer.current)
+        manualSyncPendingRef.current = false
+        recoverySyncQueuedRef.current = false
+        editDuringSync.current = false
+        setLastFailure('')
+        setSyncError('')
+        setRetryAt(user ? syncTransport.resumeAt() : 0)
+        setRecoverySyncStatus('device-only')
         syncReadyRef.current = false
         syncedVersion.current = user && workoutBelongsTo(user.id)
           ? Number(getStored(SYNCED_VERSION_KEY + user.id)) || null : null
@@ -1626,6 +1636,26 @@ function App() {
 
   const cloudUserId = cloudUser?.id
   const repairVersion = useRef<{ user: string; original: CloudState } | null>(null)
+  // A cooldown ends with a fresh reconciliation. Never replay a saved write or
+  // revive the previous login's consent after a delay.
+  useEffect(() => {
+    if (!cloudUserId || !retryAt || cloudActionBusy) return
+    const generation = accountGeneration.current
+    let timer: number
+    const retry = () => {
+      if (generation !== accountGeneration.current || cloudUserRef.current?.id !== cloudUserId) return
+      const until = syncTransport.resumeAt()
+      if (until) {
+        timer = window.setTimeout(retry, Math.min(2_147_483_647, Math.max(1, until - Date.now())))
+        return
+      }
+      setRetryAt(0)
+      if (!syncConflictRef.current && !syncInProgress.current) setSyncAttempt(n => n + 1)
+    }
+    retry()
+    return () => window.clearTimeout(timer)
+  }, [cloudUserId, retryAt, cloudActionBusy])
+
   useEffect(() => {
     if (syncTimer.current !== null) window.clearTimeout(syncTimer.current)
     if (!cloudUserId || !supabase) {
@@ -1648,10 +1678,19 @@ function App() {
     const choice = choiceRef.current
     choiceRef.current = null
     const reconcile = async () => {
+      if (syncTransport.resumeAt()) {
+        setRetryAt(syncTransport.resumeAt())
+        setSyncStatus('error')
+        setSyncError('Cloud busy.')
+        repairVersion.current = null
+        finishManualSync(false)
+        return
+      }
       setSyncStatus('checking')
       setSyncError('')
       try {
         for (let retry = 0; retry < 3 && active(); retry++) {
+          editDuringSync.current = false
           await waitForWorkoutWrites()
           if (!active()) return
           if (!workoutDataLoadedSafely() || staleWorkoutTab() || unsaved.current) {
@@ -1680,9 +1719,12 @@ function App() {
             setAccountRepair(remote)
             throw new Error('The account copy is damaged. Your phone is safe. Save the original before repairing it.')
           }
-          const keep = choice && choice.conflict.local === base && choice.conflict.userId === cloudUserId && remote &&
-            choice.conflict.remote.updatedAt === remote.updatedAt &&
-            canonicalRecoveryJson(choice.conflict.remote.data) === canonicalRecoveryJson(remote.data) ? choice.keep : undefined
+          const keep = choice && choice.conflict.local === base && choice.conflict.userId === cloudUserId &&
+            choice.conflict.localUpdatedAt === localUpdatedAt &&
+            (remote === null ? choice.conflict.remote === null :
+              choice.conflict.remote?.updatedAt === remote.updatedAt &&
+              canonicalRecoveryJson(choice.conflict.remote.data) === canonicalRecoveryJson(remote.data))
+            ? choice.keep : undefined
           const direction = chooseSyncDirection(remoteTime, localUpdatedAt)
           const openWorkout = Object.keys(base.currentSessionByWorkout).length > 0
           // Migration folds entry values into snapshots. Comparing a raw local snapshot
@@ -1690,9 +1732,13 @@ function App() {
           const same = incoming && sameWorkouts(normalizeData(base), incoming)
           const unseenOpenWorkout = incoming && remoteTime !== syncedVersion.current &&
             Object.keys(incoming.currentSessionByWorkout).length > 0
-          if (!repairing && remote && remoteTime !== null && !keep && !same &&
-              ((!knownUser && localMeaningful) || (direction === 'none' && (knownUser || localMeaningful)) ||
-                (direction === 'pull' && openWorkout) || (direction === 'push' && unseenOpenWorkout) || choice)) {
+          const owner = localWorkoutOwner()
+          const differentOwner = owner !== null && owner !== cloudUserId
+          const mustChoose = remote
+            ? (!knownUser && localMeaningful) || (direction === 'none' && (knownUser || localMeaningful)) ||
+              (direction === 'pull' && openWorkout) || (direction === 'push' && unseenOpenWorkout)
+            : differentOwner
+          if (!repairing && !keep && !same && (mustChoose || choice)) {
             syncReadyRef.current = false
             setSyncConflict({ remote, remoteUpdatedAt: remoteTime, local: base, localUpdatedAt, userId: cloudUserId })
             setSyncStatus('conflict')
@@ -1751,12 +1797,12 @@ function App() {
             // own confirmed write, even if another reconciliation is now due.
             rememberVersion(pushedAt)
             if (!unchanged()) continue
-            // Legacy storage has no owner field. A verified cloud save should
-            // not require another device transaction just to stamp that field.
-            if (pushedAt !== localUpdatedAt || (workoutOwner() !== undefined && !knownUser)) {
+            // A legacy save with a verified same-account association may be readable
+            // even while IndexedDB writes fail. Don't rewrite it just to stamp its owner.
+            if (pushedAt !== localUpdatedAt || !knownUser) {
               if (!await commitReplacement(base, pushedAt, unchanged)) throw new Error('Retry sync to save the new date on this phone.')
             }
-          } else if (same && remoteTime !== null && workoutOwner() !== undefined && !knownUser) {
+          } else if (same && remoteTime !== null && !knownUser) {
             if (!await commitReplacement(base, remoteTime, unchanged)) throw new Error('Retry sync to confirm this account.')
           }
           if (!active()) return
@@ -1765,6 +1811,8 @@ function App() {
           rememberVersion(localUpdatedAtRef.current)
           setStored(SYNCED_ACCOUNT_KEY, cloudUserId)
           syncReadyRef.current = true
+          if (syncTimer.current !== null) window.clearTimeout(syncTimer.current)
+          editDuringSync.current = false
           setSyncStatus('synced')
           markSynced()
           finishManualSync(true)
@@ -1777,11 +1825,21 @@ function App() {
         repairVersion.current = null
         setSyncStatus('error')
         setSyncError(errorMessage(error))
+        setLastFailure(syncFailureCategory(errorMessage(error), 'Account'))
+        setRetryAt(syncTransport.resumeAt())
         finishManualSync(false)
       }
     }
-    void reconcile()
-    return () => { cancelled = true }
+    syncInProgress.current = true
+    void reconcile().finally(() => {
+      if (!active()) return
+      syncInProgress.current = false
+      if (editDuringSync.current && !syncTransport.resumeAt() && !syncConflictRef.current) {
+        editDuringSync.current = false
+        queueCloudPushRef.current()
+      }
+    })
+    return () => { cancelled = true; syncInProgress.current = false }
   }, [cloudUserId, syncAttempt])
 
   useEffect(() => {
@@ -1791,7 +1849,8 @@ function App() {
 
     let lastCheck = Date.now()
     const reconcile = (force = false) => {
-      if (!cloudUserRef.current || document.visibilityState !== 'visible') {
+      if (!cloudUserRef.current || document.visibilityState !== 'visible' ||
+          syncInProgress.current || syncConflictRef.current || syncTransport.resumeAt()) {
         return
       }
       const now = Date.now()
@@ -2092,9 +2151,6 @@ function App() {
       if (recoverySyncTimer.current !== null) {
         window.clearTimeout(recoverySyncTimer.current)
       }
-      if (downloadReadyTimerRef.current !== null) {
-        window.clearTimeout(downloadReadyTimerRef.current)
-      }
     }
   }, [])
 
@@ -2124,6 +2180,7 @@ function App() {
     ? sortedSessions.find(session => currentSessionIdsRef.has(session.id) && !isSessionClosed(session))
     : undefined
   const programsLocked = Boolean(currentWorkoutSession)
+  const android = useAndroidUpdate(latestApk, installedBuild, screen.name === 'main', Boolean(currentWorkoutSession), releaseChecked)
 
   const reorderGroups = (workoutId: WorkoutId, activeId: string, overId: string) => {
     const workout = data.templates.find((template) => template.id === workoutId)
@@ -2331,7 +2388,7 @@ function App() {
     setEditDirty(false)
     setEditMode(false)
     setEditingProgramWorkoutId(null)
-    if (cloudUserRef.current) setSyncAttempt(n => n + 1)
+    if (cloudUserRef.current && !syncInProgress.current) setSyncAttempt(n => n + 1)
   }
 
   const beginDraft = () => {
@@ -2609,114 +2666,33 @@ function App() {
     pulseTimer.current = window.setTimeout(() => setRestPulse(false), 1100)
   }
 
-  // Version facts shared by the Android tile and its dialog. `updateAvailable`/`upToDate` can only
-  // be decided inside the native app on a build-stamped APK; everywhere else they stay false.
-  const apkStatus = () => {
-    const native = Capacitor.isNativePlatform()
-    const build = latestApk?.build ?? null
-    const released = latestApk?.publishedAt != null ? formatRelative(latestApk.publishedAt) : null
-    return {
-      native,
-      build,
-      released,
-      updateAvailable: native && build !== null && installedBuild !== null && build > installedBuild,
-      upToDate: native && build !== null && installedBuild !== null && build <= installedBuild,
+  const renderApkTileStatus = () => {
+    if (android.available || android.upToDate) {
+      return (
+        <small className="home-tile-status">
+          <span className={`sync-status ${android.available ? 'update' : 'synced'}`}>
+            <i aria-hidden="true" />
+            {android.available ? android.label : 'Up to date'}
+          </span>
+        </small>
+      )
     }
-  }
-
-  const applyAppUpdateState = (state: AppUpdateUiState) => {
-    if (state.status !== 'ready' || downloadStartedAtRef.current === null) {
-      setAppUpdateState(state)
-      return
-    }
-
-    if (downloadReadyTimerRef.current !== null) {
-      return
-    }
-
-    // A small APK can complete between two DownloadManager samples. Keep the real 100% target on
-    // screen briefly so the interpolated bar/value can visibly reach it before Install replaces it.
-    setAppUpdateState({ status: 'downloading', progress: 100, build: state.build })
-    downloadReadyTimerRef.current = window.setTimeout(() => {
-      downloadReadyTimerRef.current = null
-      downloadStartedAtRef.current = null
-      setAppUpdateState(state)
-    }, 1200)
-  }
-
-  const startAppUpdate = async () => {
-    if (downloadReadyTimerRef.current !== null) {
-      window.clearTimeout(downloadReadyTimerRef.current)
-      downloadReadyTimerRef.current = null
-    }
-    downloadStartedAtRef.current = Date.now()
-    setDisplayedDownloadProgress(0)
-    setAppUpdateState({ status: 'downloading', progress: 0 })
-    try {
-      const state = await AppUpdater.download({ url: APK_DOWNLOAD_URL })
-      applyAppUpdateState(state)
-      if (state.status === 'downloading' || state.status === 'ready') {
-        void haptics.confirm()
-      } else {
-        void haptics.reject()
-      }
-    } catch {
-      setAppUpdateState({ status: 'failed', progress: 0, detail: 'Could not start the download.' })
-      void haptics.reject()
-    }
-  }
-
-  const installAppUpdate = async () => {
-    try {
-      const state = await AppUpdater.install()
-      setAppUpdateState(state)
-      if (state.status === 'installing') {
-        void haptics.confirm()
-      } else if (state.status === 'failed' || state.status === 'permission-required') {
-        void haptics.reject()
-      }
-    } catch {
-      setAppUpdateState({ status: 'failed', progress: 100, detail: 'Could not open the installer.' })
-      void haptics.reject()
-    }
-  }
-
-  // The Android app tile — same size and styling as the other tiles. It opens an explainer dialog
-  // (what the app is, version status, download button) rather than downloading straight away. The
-  // subtitle mirrors the account tile: a status dot when the state is known.
-  const renderApkTile = () => {
-    const { native, build, updateAvailable, upToDate } = apkStatus()
-
     return (
-      <button className={`home-tile${updateAvailable ? ' update' : ''}`} type="button" onClick={() => setApkDialogOpen(true)}>
+      <small>
+        {android.native
+          ? installedBuild !== null ? `Installed · Build ${installedBuild}` : 'Installed'
+          : android.build !== null ? `Build ${android.build} available` : 'Download'}
+      </small>
+    )
+  }
+
+  const renderApkTile = () => {
+    return (
+      <button className={`home-tile${android.available ? ' update' : ''}`} type="button" onClick={() => setApkDialogOpen(true)}>
         <span className="home-tile-icon"><Icon name="download" size={22} /></span>
         <span className="home-tile-text">
           <span>Android</span>
-          {updateAvailable ? (
-            <small className="home-tile-status">
-              <span className="sync-status update">
-                <i aria-hidden="true" />
-                Update available
-              </span>
-            </small>
-          ) : upToDate ? (
-            <small className="home-tile-status">
-              <span className="sync-status synced">
-                <i aria-hidden="true" />
-                Up to date
-              </span>
-            </small>
-          ) : (
-            <small>
-              {native
-                ? installedBuild !== null
-                  ? `Installed · Build ${installedBuild}`
-                  : 'Installed'
-                : build !== null
-                  ? `Build ${build} available`
-                  : 'Download'}
-            </small>
-          )}
+          {renderApkTileStatus()}
         </span>
       </button>
     )
@@ -2854,9 +2830,9 @@ function App() {
                   <span className="home-tile-text">
                     <span>Account</span>
                     <small className="home-tile-status">
-                      <span className={`sync-status ${syncStatus}`}>
+                      <span className={`sync-status ${retryAt && syncStatus === 'error' ? 'update' : syncStatus}`}>
                         <i aria-hidden="true" />
-                        {syncStatusLabel(syncStatus)}
+                        {retryAt && syncStatus === 'error' ? 'Waiting' : syncStatusLabel(syncStatus)}
                       </span>
                     </small>
                   </span>
@@ -3009,7 +2985,7 @@ function App() {
                       <span className="hist-main">
                         <strong>{workout.name}</strong>
                         <small>{formatHistorySessionLine(session, showHistoryProgram, formatDate)}</small>
-                        <small className="hist-ago">{formatRelative(session.createdAt)}</small>
+                        <small className="hist-ago">{formatWorkoutAge(session.createdAt)}</small>
                       </span>
                       <span className={`hist-chip ${status}`}>
                         {sessionStatusLabel(status)}
@@ -3118,6 +3094,7 @@ function App() {
   }
 
   const retryCloudSync = () => {
+    if (syncInProgress.current || syncTransport.resumeAt()) return
     setCloudActionError('')
     manualSyncPendingRef.current = true
     setSyncAttempt((current) => current + 1)
@@ -3128,12 +3105,14 @@ function App() {
     setCloudActionBusy(true)
     setCloudActionError('')
     accountGeneration.current++
+    syncInProgress.current = false
     syncReadyRef.current = false
     const prior = cloudUserRef.current
     try {
       const { error } = await supabase.auth.signOut({ scope: 'local' })
       if (error) throw error
-      removeStored(SYNCED_ACCOUNT_KEY)
+      // Retain legacy provenance if sign-out beat the first storage commit.
+      if (workoutOwner() !== undefined) removeStored(SYNCED_ACCOUNT_KEY)
       if (prior) removeStored(SYNCED_VERSION_KEY + prior.id)
       if (prior) removeStored(LAST_SYNCED_KEY + ':' + prior.id)
       setLastSyncedAt(null)
@@ -3605,7 +3584,7 @@ function App() {
         return true
       } : undefined,
       onConfirm: async () => {
-        const finishedAt = Date.now()
+        const finishedAt = workoutFinishTime(session.createdAt, Date.now())
         const update = (current: AppData) => ({
           ...current,
           sessions: current.sessions.map((candidate) =>
@@ -4931,7 +4910,7 @@ function App() {
             : current)
           return false
         }
-        if (!await commitReplacement(buildInitialData(), undefined, undefined, true)) return false
+        if (!await commitReplacement(buildInitialData(), undefined, undefined, true, true)) return false
         stopRestTimer()
         setConfirmDialog(null)
       },
@@ -5218,10 +5197,12 @@ function App() {
                       ))}
                       <small>Account copies were left unchanged.</small>
                     </details>
+                  ) : retryAt && statusClass === 'error' && !recoveryLocalError ? (
+                    <RetryNotice at={retryAt} />
                   ) : recoveryError && !recoveryLocalError && (
                     <span className="cloud-error" role="alert">{recoveryError}</span>
                   )}
-                  {statusClass === 'error' && (
+                  {statusClass === 'error' && !retryAt && (
                     <button className="choice" type="button" onClick={() => void syncRecoveryCopies()}>Retry sync</button>
                   )}
                 </div>
@@ -5381,19 +5362,23 @@ function App() {
           </div>
         </Dialog>
       )}
-      {accountDialogOpen && cloudUser && !passwordDialog && (
+      {accountDialogOpen && cloudUser && !passwordDialog && !syncConflict && (
         <Dialog title="Account">
           <p className="dialog-help">Signed in as {cloudUser.email}</p>
-          <div className="account-status">
-            <span className={`sync-status ${syncStatus}`} aria-live="polite">
-              <i aria-hidden="true" />
-              {syncStatusLabel(syncStatus)}
-            </span>
-            <small>{lastSyncedAt !== null ? `Last synced ${formatRelative(lastSyncedAt)}` : 'Not synced on this device'}</small>
-            {syncStatus === 'error' && syncError && <span className="cloud-error">{syncError}</span>}
+          <AccountStatus
+            saving={phoneSaving} storageError={storageError}
+            accountState={syncStatus} accountLabel={syncStatusLabel(syncStatus)}
+            retryAt={retryAt} installedBuild={installedBuild}
+            lastSync={lastSyncedAt === null ? null : formatRelative(lastSyncedAt)}
+            lastSyncDate={lastSyncedAt === null ? null : formatAbsolute(lastSyncedAt, true)}
+            lastFailure={storageError || recoveryLocalError ? 'Local storage' : recoveryIssues.length ? 'Verification' : lastFailure}
+            pending={recoveryStore.copies.filter(c => c.owner === cloudUser.id && confirmedCopies.get(c.id) !== c.hash).length +
+              Object.values(recoveryStore.pendingDeletes ?? {}).filter(owner => owner === cloudUser.id).length}
+          >
+            {syncStatus === 'error' && syncError && syncError !== 'Cloud busy.' && <span className="cloud-error">{syncError}</span>}
             {cloudActionError && <span className="cloud-error" role="alert">{cloudActionError}</span>}
             {recoveryLocalError && <small>{syncStatus === 'synced' ? 'Workouts synced. Device recovery storage needs attention.' : 'Device recovery storage needs attention.'}</small>}
-            {recoveryError && <span className="cloud-error" role="alert">{recoverySyncStatus === 'error' && 'Recovery copies · '}{recoveryError}</span>}
+            {recoveryError && recoveryError !== 'Cloud busy.' && <span className="cloud-error" role="alert">{recoverySyncStatus === 'error' && 'Recovery copies · '}{recoveryError}</span>}
             {accountRepair && <button className="choice" type="button" onClick={() => {
               const damaged = accountRepair
               const id = cloudUser.id
@@ -5414,12 +5399,12 @@ function App() {
                 },
               })
             }}>Repair account data</button>}
-          </div>
+          </AccountStatus>
           <div className="choice-list">
-            <button className="choice" type="button" onClick={retryCloudSync}>
+            {!retryAt && <button className="choice" type="button" onClick={retryCloudSync} disabled={syncStatus === 'checking' || syncStatus === 'syncing'}>
               <Icon name="cloud" size={18} />
               <span>Sync</span>
-            </button>
+            </button>}
             {(recoveryLocalError || recoverySyncStatus === 'error') && (
               <button className="choice" type="button" onClick={() => {
                 setAccountDialogOpen(false)
@@ -5448,30 +5433,17 @@ function App() {
       )}
       {apkDialogOpen &&
         (() => {
-          const { native, build, released, updateAvailable, upToDate } = apkStatus()
-          const nativeUpdater = native && appUpdateState.status !== 'unsupported'
-          const updateBusy = appUpdateState.status === 'checking' || appUpdateState.status === 'downloading'
-          const updateReady = isDownloadedBuildInstallable(appUpdateState, build, installedBuild)
-          const downloadedBuild = appUpdateState.build ?? null
-          const reinstallReady =
-            updateReady && downloadedBuild !== null && installedBuild !== null && downloadedBuild === installedBuild
-          const readyAction = reinstallReady
-            ? `Reinstall build ${downloadedBuild}`
-            : updateReady
-              ? `Install build ${downloadedBuild}`
-              : null
-          const downloadAction = upToDate
-            ? `Download build ${build} again`
-            : build !== null
-              ? `Download build ${build}`
-              : 'Download latest build'
+          const { native, build, ready, available: updateAvailable, upToDate, state, needsRefresh } = android
+          const released = latestApk ? formatRelative(latestApk.publishedAt) : null
+          const nativeUpdater = native && state.status !== 'unsupported' && installedBuild !== null
+          const updateBusy = state.status === 'checking' || state.status === 'downloading' || state.status === 'installing'
           return (
             <Dialog title="Android app">
               <div className="account-status app-update-status">
                 {updateAvailable ? (
                   <span className="sync-status update">
                     <i aria-hidden="true" />
-                    Update available
+                    {android.label}
                   </span>
                 ) : upToDate ? (
                   <span className="sync-status synced">
@@ -5502,60 +5474,45 @@ function App() {
                     {released && <small>Released {released}</small>}
                   </p>
                 </div>
+                {updateAvailable && !needsRefresh && latestApk?.notes && (
+                  <p className="app-build-row">
+                    <strong>What’s new</strong>
+                    <span>{latestApk.notes}</span>
+                  </p>
+                )}
               </div>
-              {nativeUpdater && appUpdateState.status === 'downloading' && (
-                <div className="update-progress" role="status" aria-label={`Downloading ${displayedDownloadProgress}%`}>
-                  <span>Downloading <strong>{displayedDownloadProgress}%</strong></span>
-                  <div
-                    className="update-progress-track"
-                    role="progressbar"
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={displayedDownloadProgress}
-                  >
-                    <i style={{ transform: `scaleX(${displayedDownloadProgress / 100})` }} />
-                  </div>
-                </div>
+              {updateAvailable && state.status === 'downloading' && (
+                <DownloadProgress key={build} progress={state.progress} />
               )}
-              {nativeUpdater && appUpdateState.status === 'ready' && updateReady && (
-                <p className="dialog-help">
-                  {reinstallReady
-                    ? `Build ${downloadedBuild} is already installed. Reinstall only if needed.`
-                    : `Build ${downloadedBuild} is downloaded and ready to install.`}
+              {updateAvailable && currentWorkoutSession ? (
+                <p className="dialog-help">Finish your workout before updating.</p>
+              ) : needsRefresh && !updateBusy ? (
+                <p className="dialog-help">Build {state.build} is newer than the release info. Check again before installing.</p>
+              ) : updateAvailable && state.status === 'waiting' ? (
+                <p className="dialog-help">The update will download on unmetered Wi-Fi. Downloading now may use mobile data.</p>
+              ) : updateAvailable && state.detail ? (
+                <p className={state.status === 'failed' ? 'auth-error' : 'dialog-help'} role={state.status === 'failed' ? 'alert' : 'status'}>
+                  {state.detail}
                 </p>
-              )}
-              {nativeUpdater && appUpdateState.status === 'ready' && !updateReady && (
-                <p className="dialog-help">The saved download is outdated. Download the latest build again.</p>
-              )}
-              {nativeUpdater && appUpdateState.status === 'installing' && (
-                <p className="dialog-help">Installer opened.</p>
-              )}
-              {nativeUpdater && appUpdateState.detail && (
-                <p className={appUpdateState.status === 'failed' ? 'auth-error' : 'dialog-help'} role={appUpdateState.status === 'failed' ? 'alert' : 'status'}>
-                  {appUpdateState.detail}
-                </p>
-              )}
-              <div className="choice-list">
-                {nativeUpdater ? (
+              ) : null}
+              {updateAvailable && nativeUpdater && !updateBusy && releaseChecked && (
+                <div className="choice-list">
                   <button
                     className="choice"
                     type="button"
-                    disabled={updateBusy || appUpdateState.status === 'installing'}
-                    aria-busy={updateBusy}
-                    onClick={() => void (updateReady ? installAppUpdate() : startAppUpdate())}
+                    disabled={Boolean(currentWorkoutSession) || recheckingRelease}
+                    onClick={needsRefresh ? () => {
+                      setRecheckingRelease(true)
+                      void refreshVersionInfo(true, state.build).finally(() => setRecheckingRelease(false))
+                    } : android.start}
                   >
-                    <Icon name={updateReady ? 'forward' : 'download'} size={18} />
-                    <span>
-                      {appUpdateState.status === 'checking'
-                        ? 'Checking…'
-                        : appUpdateState.status === 'downloading'
-                          ? 'Downloading…'
-                          : appUpdateState.status === 'installing'
-                            ? 'Installer opened'
-                            : readyAction ?? downloadAction}
-                    </span>
+                    <Icon name={needsRefresh ? 'cloud' : ready ? 'forward' : 'download'} size={18} />
+                    <span>{recheckingRelease ? 'Checking…' : needsRefresh ? 'Check again' : ready ? 'Update now' : 'Download now'}</span>
                   </button>
-                ) : (
+                </div>
+              )}
+              {(!native || (!nativeUpdater && !upToDate && !currentWorkoutSession)) && (
+                <div className="choice-list">
                   <a
                     className="choice"
                     href={APK_DOWNLOAD_URL}
@@ -5566,8 +5523,8 @@ function App() {
                     <Icon name="download" size={18} />
                     <span>{native ? 'Download in browser' : build !== null ? `Download build ${build}` : 'Download'}</span>
                   </a>
-                )}
-              </div>
+                </div>
+              )}
               <button className="choice-cancel" type="button" onClick={() => setApkDialogOpen(false)}>
                 Close
               </button>
@@ -5595,7 +5552,17 @@ function App() {
           </div>
         </Dialog>
       )}
-      {syncConflict && (
+      {syncConflict && syncConflict.remoteUpdatedAt === null && (
+        <Dialog title="Copy workouts to this account?" focusContainer>
+          <p className="dialog-help">These workouts were saved under another account. This account is empty.</p>
+          <p className="dialog-help">Copying uploads this device’s workouts and programs to {cloudUser?.email}. Cancel to keep them on this device without uploading.</p>
+          <div className="choice-list">
+            <button className="choice" type="button" onClick={() => resolveSyncConflict('device')}>Copy to this account</button>
+            <button className="choice" type="button" onClick={() => void cancelSyncConflict()}>Cancel and sign out</button>
+          </div>
+        </Dialog>
+      )}
+      {syncConflict && syncConflict.remoteUpdatedAt !== null && (
         <Dialog title="Choose data" focusContainer>
           <p className="dialog-help">The copy you choose replaces the other one. A recovery copy is saved first.</p>
           <div className="choice-list">
@@ -5655,7 +5622,7 @@ function App() {
         <Dialog title={getSessionWorkout(historyOptionsSession).name}>
           <div className="dialog-session-meta">
             <p>{formatHistorySessionLine(historyOptionsSession, showHistoryProgram)}</p>
-            <small>{formatRelative(historyOptionsSession.createdAt)}</small>
+            <small>{formatWorkoutAge(historyOptionsSession.createdAt)}</small>
           </div>
           <div className="choice-list">
             <button
@@ -5796,9 +5763,13 @@ function exceedsBackupLimit(data: AppData) {
   return backupByteLength(JSON.stringify(data)) > MAX_BACKUP_BYTES
 }
 
-function workoutBelongsTo(accountId: string) {
+function localWorkoutOwner() {
   const owner = workoutOwner()
-  return owner === undefined ? getStored(SYNCED_ACCOUNT_KEY) === accountId : owner === accountId
+  return owner === undefined ? getStored(SYNCED_ACCOUNT_KEY) : owner
+}
+
+function workoutBelongsTo(accountId: string) {
+  return localWorkoutOwner() === accountId && getStored(SYNCED_ACCOUNT_KEY) === accountId
 }
 
 function sameWorkouts(a: AppData, b: AppData) {
@@ -5834,7 +5805,7 @@ function transitionSession(data: AppData, id: string, now = Date.now()): AppData
     session.groupEntries[group.id]?.entries[group.activeVariantId]?.result)
   const updated = {
     ...session, workoutSnapshot: snapshotWorkoutForSession(template, session),
-    finishedAt: done ? session.finishedAt ?? Math.max(session.createdAt + 1, now) : undefined,
+    finishedAt: done ? session.finishedAt ?? workoutFinishTime(session.createdAt, now) : undefined,
   }
   return {
     ...data, sessions: data.sessions.map(candidate => candidate.id === id ? updated : candidate),
@@ -6439,6 +6410,10 @@ function formatRelative(timestamp: number) {
 
 function plural(count: number, unit: string) {
   return `${count} ${unit}${count === 1 ? '' : 's'} ago`
+}
+
+function formatWorkoutAge(timestamp: number) {
+  return timestamp > Date.now() ? 'Future date' : formatRelative(timestamp)
 }
 
 function formatHistorySessionLine(session: WorkoutSession, includeProgram = false, formatDate = formatAbsolute) {

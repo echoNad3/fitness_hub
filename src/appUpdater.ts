@@ -2,6 +2,7 @@ import { registerPlugin } from '@capacitor/core'
 
 export type AppUpdateStatus =
   | 'idle'
+  | 'waiting'
   | 'downloading'
   | 'ready'
   | 'installing'
@@ -15,10 +16,15 @@ export interface AppUpdateState {
   build?: number
 }
 
+type Release = { build: number; sha256?: string }
+type DownloadRequest = Release & { url: string }
+
 interface AppUpdaterPlugin {
-  download(options: { url: string }): Promise<AppUpdateState>
-  getStatus(): Promise<AppUpdateState>
-  install(): Promise<AppUpdateState>
+  prepare(options: DownloadRequest): Promise<AppUpdateState>
+  download(options: DownloadRequest): Promise<AppUpdateState>
+  getStatus(options?: DownloadRequest & { prepare: true }): Promise<AppUpdateState>
+  install(options: Release): Promise<AppUpdateState>
 }
 
+export const APK_DOWNLOAD_URL = 'https://github.com/echoNad3/fitness_hub/releases/latest/download/app-debug.apk'
 export const AppUpdater = registerPlugin<AppUpdaterPlugin>('AppUpdater')

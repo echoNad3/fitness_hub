@@ -2,7 +2,8 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL, isCloudConfigured } from './cloudConfig'
 import { saveObservedCloudState } from './cloudWrite'
 import { isProtectedRecoveryCopy, type RecoverySnapshot } from './recovery'
-import { timedCloudFetch } from './cloudRequests'
+import type { RecoveryDeletion } from './recoverySync'
+import { syncTransport } from './cloudRequests'
 import { getStored, removeStored, setStored } from './storage'
 
 const RECOVERY_PAGE_SIZE = 200
@@ -11,7 +12,7 @@ const RECOVERY_PAYLOAD_BATCH = 5
 // Null when cloud is not configured, so the app degrades to offline-only.
 export const supabase: SupabaseClient | null = isCloudConfigured()
   ? createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
-    global: { fetch: timedCloudFetch },
+    global: { fetch: syncTransport.fetch },
     auth: {
       // The production bundle can evaluate the SDK's cached write probe before migration frees
       // localStorage. A full store still allows reads: never hide a saved session behind that probe.
@@ -47,6 +48,7 @@ export async function loadCloudState(userId: string): Promise<CloudState | null>
     .select('data, updated_at')
     .eq('user_id', userId)
     .maybeSingle()
+    .retry(false)
 
   if (error) {
     throw new Error(error.message)
@@ -86,7 +88,7 @@ export async function loadCloudRecoveryIndex(userId: string): Promise<CloudRecov
   while (true) {
     let query = requireClient().from('app_recovery_snapshots')
       .select('id, created_at, reason, data_hash, retention')
-      .eq('user_id', userId).order('id').limit(RECOVERY_PAGE_SIZE)
+      .eq('user_id', userId).order('id').limit(RECOVERY_PAGE_SIZE).retry(false)
     if (cursor) query = query.gt('id', cursor)
     const { data, error } = await query
     if (error) throw new Error(error.message)
@@ -108,6 +110,7 @@ export async function loadCloudRecoverySnapshots(userId: string, ids: string[]):
       .select('id, created_at, reason, data_hash, data, retention')
       .eq('user_id', userId)
       .in('id', ids.slice(start, start + RECOVERY_PAYLOAD_BATCH))
+      .retry(false)
     if (error) throw new Error(error.message)
     result.push(...(data ?? []).map((row) => ({
       id: row.id,
@@ -141,16 +144,20 @@ export async function saveCloudRecoverySnapshots(userId: string, copies: Recover
   }
 }
 
-export async function deleteCloudRecoverySnapshots(userId: string, ids: string[], stillCurrent = () => true) {
-  if (ids.length === 0) return
-  for (let start = 0; start < ids.length; start += 100) {
+export async function deleteCloudRecoverySnapshots(userId: string, deletions: RecoveryDeletion[], stillCurrent = () => true) {
+  for (const { id, expected } of deletions) {
     if (!stillCurrent()) return
-    const { error } = await requireClient()
-      .from('app_recovery_snapshots')
-      .delete()
-      .eq('user_id', userId)
-      .in('id', ids.slice(start, start + 100))
-    if (error) throw new Error(error.message)
+    // Send only one verified payload per transaction. Never fall back to a delete by ID.
+    const { data, error } = await requireClient().rpc('delete_recovery_copy_if_unchanged', {
+      p_user_id: userId, p_id: id,
+      p_expected: expected && {
+        id: expected.id, created_at: new Date(expected.createdAt).toISOString(),
+        reason: expected.reason, data_hash: expected.hash,
+        retention: expected.retention ?? null, data: expected.data,
+      },
+    })
+    if (error) throw new Error('The account could not confirm the deletion. Retry sync.')
+    if (data !== true) throw new Error('The account copy changed. Retry sync.')
   }
 }
 
@@ -162,7 +169,7 @@ export async function loadCloudRecoveryDeletedIds(userId: string): Promise<strin
       .from('app_recovery_deletions')
       .select('id')
       .eq('user_id', userId)
-      .order('id').limit(RECOVERY_PAGE_SIZE)
+      .order('id').limit(RECOVERY_PAGE_SIZE).retry(false)
     if (cursor) query = query.gt('id', cursor)
     const { data, error } = await query
 
@@ -171,20 +178,5 @@ export async function loadCloudRecoveryDeletedIds(userId: string): Promise<strin
     result.push(...rows.flatMap((row) => (typeof row.id === 'string' ? [row.id] : [])))
     if (rows.length < RECOVERY_PAGE_SIZE) return result
     cursor = rows[rows.length - 1].id
-  }
-}
-
-export async function saveCloudRecoveryDeletedIds(userId: string, ids: string[], stillCurrent = () => true) {
-  if (ids.length === 0) return
-  const deletedAt = new Date().toISOString()
-  for (let start = 0; start < ids.length; start += 100) {
-    if (!stillCurrent()) return
-    const { error } = await requireClient()
-      .from('app_recovery_deletions')
-      .upsert(
-        ids.slice(start, start + 100).map((id) => ({ user_id: userId, id, deleted_at: deletedAt })),
-        { onConflict: 'user_id,id' },
-      )
-    if (error) throw new Error(error.message)
   }
 }

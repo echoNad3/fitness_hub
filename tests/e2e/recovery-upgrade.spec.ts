@@ -215,6 +215,83 @@ test('removing a verified older device original keeps account verification worki
   expect(writes).toEqual([])
 })
 
+test('deleting an account copy preserves a late replacement and retries only the approved contents', async ({ page }) => {
+  const { data, rows, writes } = await seedArchive(page, 'modern')
+  const list = await openCopies(page)
+  await expect(list.getByText('Cloud synced', { exact: true })).toBeVisible()
+  const original = structuredClone(rows[0])
+  const requests: unknown[] = []
+  await page.route('**/rest/v1/**', route => {
+    const request = route.request()
+    if (request.method() === 'GET') return route.fallback()
+    // Another device changed the payload after the final verification read.
+    if (!requests.length && !writes.length) rows[0].data.restSeconds = 888
+    if (request.url().endsWith('/rpc/delete_recovery_copy_if_unchanged')) {
+      const body = request.postDataJSON()
+      requests.push(body)
+      const matches = rows[0].data.restSeconds === body.p_expected?.data?.restSeconds
+      if (matches) rows.pop()
+      return route.fulfill({ json: matches })
+    }
+    if (request.method() === 'DELETE') rows.pop()
+    return route.fallback()
+  })
+  await list.getByRole('button', { name: /Manual copy/ }).click()
+  await page.getByRole('button', { name: 'Delete copy' }).click()
+  await page.getByRole('dialog', { name: 'Delete recovery copy?' }).getByRole('button', { name: 'Delete', exact: true }).click()
+  await expect.poll(() => requests.length + writes.filter(write => write.startsWith('DELETE')).length).toBe(1)
+  expect(rows[0]?.data.restSeconds).toBe(888)
+  expect(writes).toEqual([])
+  expect(requests[0]).toEqual({ p_user_id: userId, p_id: original.id, p_expected: original })
+  await page.getByRole('button', { name: /Recovery copies/ }).click()
+  await expect(list.getByText('Cloud sync paused', { exact: true })).toBeVisible()
+  await page.reload()
+  const reopened = await openCopies(page)
+  await expect(reopened.getByText('Cloud sync paused', { exact: true })).toBeVisible()
+  expect(requests).toHaveLength(1)
+  rows[0] = original
+  await reopened.getByRole('button', { name: 'Retry sync' }).click()
+  await expect(reopened.getByText('Cloud synced', { exact: true })).toBeVisible()
+  expect(requests).toHaveLength(2)
+  expect(rows).toEqual([])
+  expect(writes).toEqual([])
+  expect(await savedSessions(page)).toEqual(data.sessions)
+})
+
+test('a missing deletion RPC keeps the request queued and a lost reply reconciles without deleting twice', async ({ page }) => {
+  const { rows, writes } = await seedArchive(page, 'modern')
+  const list = await openCopies(page)
+  await expect(list.getByText('Cloud synced', { exact: true })).toBeVisible()
+  let attempts = 0
+  await page.route('**/rest/v1/rpc/delete_recovery_copy_if_unchanged', route => {
+    attempts++
+    if (attempts === 1) return route.fulfill({ status: 404, json: { message: 'RPC missing' } })
+    rows.pop()
+    return route.abort('failed')
+  })
+  await page.route('**/rest/v1/app_recovery_deletions*', route => {
+    if (route.request().method() !== 'GET') return route.fallback()
+    return route.fulfill({ json: rows.length ? [] : [{ id: 'modern' }] })
+  })
+  await list.getByRole('button', { name: /Manual copy/ }).click()
+  await page.getByRole('button', { name: 'Delete copy' }).click()
+  await page.getByRole('dialog', { name: 'Delete recovery copy?' }).getByRole('button', { name: 'Delete', exact: true }).click()
+  await page.getByRole('button', { name: /Recovery copies/ }).click()
+  await expect(list.getByText('Cloud sync paused', { exact: true })).toBeVisible()
+  expect(attempts).toBe(1)
+  expect(rows).toHaveLength(1)
+  expect(writes).toEqual([])
+  await list.getByRole('button', { name: 'Retry sync' }).click()
+  await expect.poll(() => attempts).toBe(2)
+  await expect(list.getByText('Cloud sync paused', { exact: true })).toBeVisible()
+  await page.reload()
+  const reopened = await openCopies(page)
+  await expect(reopened.getByText('Cloud synced', { exact: true })).toBeVisible()
+  await expect(reopened.getByRole('button', { name: /Manual copy/ })).toHaveCount(0)
+  expect(attempts).toBe(2)
+  expect(writes).toEqual([])
+})
+
 test('a successful request alone cannot mark a missing backup as in the account', async ({ page }) => {
   const { data } = await seedArchive(page, 'reordered')
   const list = await openCopies(page)

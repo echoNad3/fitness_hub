@@ -4,6 +4,7 @@ import {
 } from './recovery.ts'
 
 export type RecoveryIndex = Pick<RecoverySnapshot, 'id' | 'createdAt' | 'reason' | 'hash' | 'retention'>
+export type RecoveryDeletion = { id: string; expected: RecoverySnapshot | null }
 
 export function missingRecoveryIds(local: RecoverySnapshot[], remote: RecoveryIndex[], deletedIds: string[]) {
   const known = new Map(local.map(copy => [copy.id, copy.hash]))
@@ -18,10 +19,15 @@ export type RecoveryIssue = {
 
 // Removing a phone copy can remove the only verifiable field order for a pre-v2 account row.
 // Retain only an account-bound content digest alongside its deletion record, never the workout.
-export async function removedCopyProof(owner: string, copy: RecoveryIndex, data: unknown) {
-  const bytes = new TextEncoder().encode(canonicalRecoveryJson([owner, copy.id, copy.hash, copy.reason, copy.createdAt, data]))
+export async function removedCopyProof(owner: string, copy: RecoveryIndex, data: unknown, legacy = false) {
+  const contents = [owner, copy.id, copy.hash, copy.reason, copy.createdAt, data]
+  // A second device may have pinned a rolling copy while the first was offline.
+  // Unprefixed proofs from older versions covered only the original contents.
+  if (!legacy) contents.push(isProtectedRecoveryCopy(copy))
+  const bytes = new TextEncoder().encode(canonicalRecoveryJson(contents))
   const digest = await crypto.subtle.digest('SHA-256', bytes)
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+  const hex = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+  return legacy ? hex : 'v2:' + hex
 }
 
 // Verify the entire read before allowing a write. Even one insertion can rotate other rows.
@@ -50,24 +56,23 @@ export async function checkRecoveryIndex(options: {
   }).map(meta => meta.id))
   const raw = await read([...inspect])
   const verified = new Map<string, RecoverySnapshot>()
-  const removed = new Set<string>()
+  const removed = new Map<string, RecoverySnapshot>()
   const metadata = new Map(index.map(row => [row.id, row]))
   for (const item of raw) {
     if (!item || typeof item !== 'object' || !('id' in item) || typeof item.id !== 'string' || !inspect.has(item.id)) continue
     const proof = options.removedProofs?.[item.id]
     const meta = metadata.get(item.id)
-    if (typeof proof === 'string' && !byId.has(item.id) && meta) {
-      if ('data' in item && 'hash' in item && item.hash === meta.hash &&
-          'createdAt' in item && item.createdAt === meta.createdAt && 'reason' in item && item.reason === meta.reason &&
-          (!('owner' in item) || item.owner === undefined || item.owner === owner) &&
-          ('retention' in item ? item.retention : undefined) === meta.retention &&
-          await removedCopyProof(owner, meta, item.data) === proof) {
-        removed.add(item.id)
-        continue
-      }
-      // A valid replacement with the same ID was never approved for deletion.
-      if (removing.has(item.id)) continue
+    if (typeof proof === 'string' && !byId.has(item.id) && meta &&
+        'data' in item && 'hash' in item && item.hash === meta.hash &&
+        'createdAt' in item && item.createdAt === meta.createdAt && 'reason' in item && item.reason === meta.reason &&
+        (!('owner' in item) || item.owner === undefined || item.owner === owner) &&
+        ('retention' in item ? item.retention : undefined) === meta.retention &&
+        await removedCopyProof(owner, meta, item.data, !proof.startsWith('v2:')) === proof) {
+      removed.set(item.id, { ...meta, data: item.data })
+      continue
     }
+    // Neither a valid replacement nor an older pending ID without a proof authorizes a deletion.
+    if (removing.has(item.id)) continue
     const copy = verifiedRecoverySnapshot(item, validate, byId.get(item.id))
     if (copy && (!copy.owner || copy.owner === owner)) verified.set(copy.id, copy)
   }
@@ -75,8 +80,17 @@ export async function checkRecoveryIndex(options: {
   const confirmed = new Map<string, string>()
   const remote: RecoverySnapshot[] = []
   const gone = new Set(deleted)
+  // Null means "still absent", never "delete whatever is there". A lost response can
+  // leave a pending ID already covered by an account deletion record.
+  const deletions: RecoveryDeletion[] = pending.filter(id => !metadata.has(id) && !gone.has(id))
+    .map(id => ({ id, expected: null }))
   for (const meta of index) {
-    if (removed.has(meta.id) || (gone.has(meta.id) && !removing.has(meta.id))) continue
+    const expected = removed.get(meta.id)
+    if (expected) {
+      if (removing.has(meta.id)) deletions.push({ id: meta.id, expected })
+      continue
+    }
+    if (gone.has(meta.id) && !removing.has(meta.id)) continue
     if (foreign.has(meta.id)) {
       issues.push({ copy: meta, problem: 'conflict' })
       continue
@@ -102,7 +116,6 @@ export async function checkRecoveryIndex(options: {
         continue
       }
     }
-    if (removing.has(meta.id)) continue
     confirmed.set(copy.id, copy.hash)
     // A verified match doesn't transfer ownership of a device-only original.
     if (previous && !previous.owner) continue
@@ -115,7 +128,7 @@ export async function checkRecoveryIndex(options: {
     }
     remote.push(accountCopy)
   }
-  return { local, remote, confirmed, issues }
+  return { local, remote, confirmed, issues, deletions }
 }
 
 export function pendingRecoveryUploads(copies: RecoverySnapshot[], remote: RecoveryIndex[]) {

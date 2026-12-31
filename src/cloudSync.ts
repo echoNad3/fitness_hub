@@ -1,5 +1,17 @@
 export type SyncDirection = 'pull' | 'push' | 'none'
 
+// The troubleshooting summary never includes raw errors or private user data.
+export function syncFailureCategory(message: string, area: 'Account' | 'Recovery') {
+  if (/access denied/i.test(message)) return 'Access denied'
+  if (/cloud busy/i.test(message)) return 'Cloud busy'
+  if (/timed out/i.test(message)) return 'Timeout'
+  if (/no internet/i.test(message)) return 'Offline'
+  if (/connection|server/i.test(message)) return 'Connection'
+  if (/damaged|verify|verified/i.test(message)) return 'Verification'
+  if (/storage|save.*device/i.test(message)) return 'Local storage'
+  return area + ' sync'
+}
+
 type ComparableAppData = {
   sessions: unknown[]
   templates: unknown

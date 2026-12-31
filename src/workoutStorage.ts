@@ -1,6 +1,9 @@
 import { getStored, removeStored, setStored } from './storage.ts'
 
 const LEGACY_KEY = 'fitness-hub-v1'
+// localStorage has no transactions across keys. Keep provenance in the same
+// atomic write and strip it before the app sees, exports or syncs a workout.
+const LEGACY_OWNER = '_fitnessHubLocalOwner'
 const TIMESTAMP_KEY = 'fitness-hub-v1-updated-at'
 const DATABASE = 'fitness-hub-workouts'
 type Data = Record<string, unknown> & { sessions: Array<{ id: string }> }
@@ -52,7 +55,11 @@ function loadLegacyWorkout() {
 
 export async function initializeWorkoutStorage() {
   legacyOnly = typeof indexedDB === 'undefined'
-  if (legacyOnly) return loadLegacyWorkout()
+  if (legacyOnly) {
+    loadLegacyWorkout()
+    owner = raw === null ? null : undefined
+    return
+  }
   try {
     database = await new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open(DATABASE, 1)
@@ -149,6 +156,14 @@ export function readWorkoutData(): unknown {
   const parsed: unknown = JSON.parse(raw)
   // null means no stored bytes to loadData(). A saved JSON null is damaged data.
   if (parsed === null) throw new Error('Stored workout data is invalid.')
+  if (typeof parsed === 'object' && LEGACY_OWNER in parsed) {
+    const savedOwner = parsed[LEGACY_OWNER]
+    if (savedOwner !== null && (typeof savedOwner !== 'string' || !savedOwner)) {
+      throw new Error('Stored workout owner is invalid.')
+    }
+    owner = savedOwner
+    Reflect.deleteProperty(parsed, LEGACY_OWNER)
+  }
   return parsed
 }
 
@@ -174,7 +189,7 @@ export function persistWorkoutData(value: unknown, updatedAt: number, account = 
     }
     try {
       if (!database) {
-        if (!legacyOnly || !setStored(LEGACY_KEY, JSON.stringify(data))) return false
+        if (!legacyOnly || !setStored(LEGACY_KEY, JSON.stringify({ ...data, [LEGACY_OWNER]: account }))) return false
       } else {
         const nextSessions = new Map(data.sessions.map(session => [session.id, session]))
         if (nextSessions.size !== data.sessions.length) return false
