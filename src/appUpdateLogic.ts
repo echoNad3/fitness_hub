@@ -12,26 +12,9 @@ export function isDownloadedBuildInstallable(
     return false
   }
 
-  const downloadedBuild = update.build ?? null
-  if (downloadedBuild === null) {
-    return false
-  }
-
-  if (latestBuild !== null && downloadedBuild === latestBuild) {
-    return true
-  }
-
-  if (installedBuild === null) {
-    return false
-  }
-
-  if (latestBuild === null) {
-    // The APK itself is still package-validated by the native plugin. When release metadata is
-    // temporarily unavailable, permit a same/newer downloaded build but never a downgrade.
-    return downloadedBuild >= installedBuild
-  }
-
-  return latestBuild <= installedBuild && downloadedBuild === installedBuild
+  // Offline, a native-validated newer download remains usable. Never offer a reinstall.
+  return installedBuild !== null && update.build !== undefined && update.build > installedBuild &&
+    (latestBuild === null || latestBuild === update.build)
 }
 
 export function nextDisplayedDownloadProgress(current: number, reported: number) {

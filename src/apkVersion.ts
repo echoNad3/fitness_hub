@@ -14,6 +14,9 @@ export type LatestApk = {
   build: number
   // When the release was published (epoch ms).
   publishedAt: number
+  // Absent on releases cached by the original Android updater.
+  sha256?: string
+  notes?: string
 }
 
 export function readCachedLatestApk(): LatestApk | null {
@@ -32,10 +35,11 @@ export function parseCachedLatestApk(cached: string | null): LatestApk | null {
   }
 }
 
-export async function fetchLatestApk(signal?: AbortSignal): Promise<LatestApk | null> {
+export async function fetchLatestApk(signal?: AbortSignal, minimumBuild = 0): Promise<LatestApk | null> {
   const manifest = await fetchLatestManifest(signal)
   if (signal?.aborted) return readCachedLatestApk()
-  if (manifest) {
+  // During deployment GitHub can already have a newer release than the Pages manifest.
+  if (manifest && manifest.build >= minimumBuild) {
     setStored(LATEST_RELEASE_CACHE_KEY, JSON.stringify(manifest))
     return manifest
   }
@@ -49,13 +53,8 @@ export async function fetchLatestApk(signal?: AbortSignal): Promise<LatestApk | 
     if (!response.ok) {
       return readCachedLatestApk()
     }
-    const release = (await response.json()) as { tag_name?: unknown; name?: unknown; published_at?: unknown }
-    const publishedAt = typeof release.published_at === 'string' ? Date.parse(release.published_at) : NaN
-    const latest = parseLatestApk({
-      build: parseBuild(release.tag_name) ?? parseBuild(release.name),
-      publishedAt,
-    })
-    if (signal?.aborted || !latest) {
+    const latest = parseGitHubApk(await response.json())
+    if (signal?.aborted || !latest || latest.build < minimumBuild) {
       return readCachedLatestApk()
     }
     setStored(LATEST_RELEASE_CACHE_KEY, JSON.stringify(latest))
@@ -63,6 +62,23 @@ export async function fetchLatestApk(signal?: AbortSignal): Promise<LatestApk | 
   } catch {
     return readCachedLatestApk()
   }
+}
+
+// Shared by the Pages manifest writer and the direct GitHub fallback.
+// Only the first, explicitly labelled paragraph is meant for the in-app dialog.
+export function parseGitHubApk(release: {
+  tag_name?: unknown; published_at?: unknown; body?: unknown
+  assets?: { name: string; digest?: string }[]
+}): LatestApk | null {
+  const tag = release?.tag_name
+  if (typeof tag !== 'string' || !/^android-v[1-9]\d*$/.test(tag)) return null
+  const build = parseBuild(tag)
+  const asset = release.assets?.find(file => file.name === 'app-debug.apk')
+  const sha256 = asset?.digest?.match(/^sha256:([a-f0-9]{64})$/)?.[1]
+  if (!sha256 || typeof release.published_at !== 'string') return null
+  const [heading, text] = typeof release.body === 'string' ? release.body.split(/\r?\n\r?\n/, 2) : []
+  const notes = heading === `## What's new in Android build ${build}` ? text : undefined
+  return parseLatestApk({ build, publishedAt: Date.parse(release.published_at), sha256, notes })
 }
 
 async function fetchLatestManifest(signal?: AbortSignal): Promise<LatestApk | null> {
@@ -85,12 +101,20 @@ export function parseLatestApk(value: unknown): LatestApk | null {
     return null
   }
   const candidate = value as Partial<LatestApk>
+  // Keep the release usable even when its optional note is malformed.
+  const notes = typeof candidate.notes === 'string' && candidate.notes.length <= 180 &&
+    /^[\p{L}\p{N}.,!?'’ -]+$/u.test(candidate.notes) ? candidate.notes.trim() : ''
   return typeof candidate.build === 'number' &&
     Number.isInteger(candidate.build) &&
     candidate.build > 0 &&
+    candidate.build <= 2_100_000_000 &&
+    (candidate.sha256 === undefined || (typeof candidate.sha256 === 'string' && /^[a-f0-9]{64}$/.test(candidate.sha256))) &&
     typeof candidate.publishedAt === 'number' &&
     Number.isFinite(candidate.publishedAt)
-    ? { build: candidate.build, publishedAt: candidate.publishedAt }
+    ? {
+        build: candidate.build, publishedAt: candidate.publishedAt,
+        ...(candidate.sha256 && { sha256: candidate.sha256 }), ...(notes && { notes }),
+      }
     : null
 }
 

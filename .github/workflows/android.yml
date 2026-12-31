@@ -66,12 +66,12 @@ jobs:
 
       - name: Write checksum and release notes
         run: |
+          cp android/release-note.json android/app/build/outputs/apk/debug/
           cd android/app/build/outputs/apk/debug
           sha256sum app-debug.apk > app-debug.apk.sha256
           {
             echo "Fitness Hub Android debug build ${{ github.run_number }}."
             echo
-            echo "Change: $(git -C ../../../../../.. log -1 --pretty=%s)"
             echo "Commit: ${{ github.sha }}"
             echo
             echo "The SHA-256 file can verify that the APK downloaded without being changed."
@@ -85,6 +85,7 @@ jobs:
             android/app/build/outputs/apk/debug/app-debug.apk
             android/app/build/outputs/apk/debug/app-debug.apk.sha256
             android/app/build/outputs/apk/debug/android-release-notes.md
+            android/app/build/outputs/apk/debug/release-note.json
           if-no-files-found: error
           retention-days: 14
 
@@ -112,6 +113,14 @@ jobs:
           tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
           [[ "$tag" =~ ^android-v([0-9]+)$ ]] || { echo "::error::Unexpected release tag"; exit 1; }
           if (( GITHUB_RUN_NUMBER > BASH_REMATCH[1] )); then
+            # Only the next release after this tag gets the note, even if builds finish out of order.
+            note="$(jq -r --arg tag "$tag" 'select(.after == $tag) | .text' android-release/release-note.json)"
+            {
+              if [[ -n "$note" ]]; then
+                printf "## What's new in Android build %s\n\n%s\n\n" "$GITHUB_RUN_NUMBER" "$note"
+              fi
+              cat android-release/android-release-notes.md
+            } > android-release/body.md
             echo "publish=true" >> "$GITHUB_OUTPUT"
           else
             echo "Build $tag already supersedes or matches this run."
@@ -125,7 +134,7 @@ jobs:
           name: Android APK build ${{ github.run_number }}
           target_commitish: ${{ github.sha }}
           make_latest: true
-          body_path: android-release/android-release-notes.md
+          body_path: android-release/body.md
           files: |
             android-release/app-debug.apk
             android-release/app-debug.apk.sha256
