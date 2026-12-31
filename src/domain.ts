@@ -88,8 +88,14 @@ export function workoutDurationSeconds(hours: number, minutes: number) {
   return total >= MIN_WORKOUT_DURATION_SECONDS && total <= MAX_WORKOUT_DURATION_SECONDS ? total : null
 }
 
+// A clock correction can put the finish before the start. Keep a valid end
+// timestamp, but don't count the one-millisecond placeholder as elapsed time.
+export function workoutFinishTime(createdAt: number, now: number) {
+  return Math.max(createdAt + 1, now)
+}
+
 export function recordedWorkoutDurationMilliseconds(createdAt: number, finishedAt?: number) {
-  if (finishedAt === undefined || finishedAt <= createdAt) return null
+  if (finishedAt === undefined || finishedAt <= createdAt + 1) return null
   const duration = finishedAt - createdAt
   return duration <= MAX_WORKOUT_DURATION_SECONDS * 1000 ? duration : null
 }

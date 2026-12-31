@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type PointerEvent } from 'react'
-import type { ProgressMetric, ProgressPoint, ProgressSeries } from './progressAnalysis'
+import type { ProgressMetric, ProgressPeriod, ProgressPoint, ProgressSeries } from './progressAnalysis'
 import { formatProgressValue } from './progressAnalysis'
 
 const CHART_WIDTH = 320
@@ -106,9 +106,10 @@ function buildPlot(points: ProgressPoint[]) {
   return { domain, x, y, dateTicks, doneCount, failedCount, path, dense, radius, markers }
 }
 
-export function ProgressChart({ series, metric, onOpenWorkout }: {
+export function ProgressChart({ series, metric, period, onOpenWorkout }: {
   series: ProgressSeries
   metric: ProgressMetric
+  period: ProgressPeriod
   onOpenWorkout: (point: ProgressPoint) => void
 }) {
   const points = series.points
@@ -126,6 +127,8 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
   const latest = points[points.length - 1]
   const selection = markers.find(point => point.sessionId === selectedId)
   const selected = selection ?? latest
+  // Don't restore a hidden selection when the user expands the range again.
+  if (selectedId !== undefined && !selection) setSelectedId(undefined)
 
   const inspect = (event: PointerEvent<SVGSVGElement>, dragging: boolean) => {
     const rect = event.currentTarget.getBoundingClientRect()
@@ -222,13 +225,13 @@ export function ProgressChart({ series, metric, onOpenWorkout }: {
         <span className="progress-picker-chevron progress-latest-chevron" aria-hidden="true" />
       </button>
 
-      {points.length > 1 && <AttemptList key={metric} points={points} selected={selected}
+      {points.length > 1 && <AttemptList key={`${metric}:${period}`} points={points} selected={selected}
         measureLabel={measureLabel} onOpenWorkout={onOpenWorkout} />}
     </>
   )
 }
 
-// Changing measure collapses the long list without resetting the chart selection.
+// Changing a filter collapses the long list without resetting the chart selection.
 function AttemptList({ points, selected, measureLabel, onOpenWorkout }: {
   points: readonly ProgressPoint[]
   selected: ProgressPoint

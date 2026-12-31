@@ -56,7 +56,13 @@ export default function ProgressAnalysisScreen({
       group.variants.map(variant => variant.id),
     )).map((id, index) => [id, index]))
     const rank = (series: typeof loads[number]) => order.get(series.points[0].variantId) ?? Infinity
+    // An old lift needs a label only when the replacement looks identical on this day.
+    const rowKey = (series: typeof loads[number]) => JSON.stringify([
+      series.programId, series.workoutId, series.name, series.workoutName, programId === 'all' && series.programName,
+    ])
+    const currentRows = new Set(loads.filter(item => rank(item) !== Infinity).map(rowKey))
     return loads.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name))
+      .map(item => ({ ...item, showRetired: rank(item) === Infinity && currentRows.has(rowKey(item)) }))
   }, [templates, sessions, programId, through])
   const selectedOption = allLoads.find(series => series.exerciseId === exerciseId)
   const rangeLoadSeries = selectedOption && progressInRange(selectedOption, period, now)
@@ -117,7 +123,7 @@ export default function ProgressAnalysisScreen({
 
           <span className="progress-context">{attemptLabel}</span>
           {selectedSeries ? (
-            <ProgressChart key={`${selectedSeries.exerciseId}:${period}`} series={selectedSeries} metric={metric} onOpenWorkout={onOpenWorkout} />
+            <ProgressChart key={selectedSeries.exerciseId} series={selectedSeries} metric={metric} period={period} onOpenWorkout={onOpenWorkout} />
           ) : (
             <>
               <div className="progress-empty-chart" role="img" aria-label={emptyText}>
@@ -179,7 +185,7 @@ export default function ProgressAnalysisScreen({
                       <span>
                         {item.name}
                         {(occurrences.get(item.name) ?? 0) > 1 && (
-                          <small>{item.workoutName}{programId === 'all' && ` · ${item.programName}`}</small>
+                          <small>{item.workoutName}{programId === 'all' && ` · ${item.programName}`}{item.showRetired && ' · Retired'}</small>
                         )}
                       </span>
                       <TrendPreview points={progressInRange(item, period, now)?.points ?? []} />

@@ -85,8 +85,10 @@ test('edited workout duration uses minute precision between 10 minutes and 3 hou
   assert.equal(workoutDurationSeconds(1.5, 0), null)
 })
 
-test('recorded workout duration becomes null only after 3 hours', () => {
+test('recorded workout duration excludes a clock correction or more than 3 hours', () => {
   const createdAt = 1_000
+  assert.equal(recordedWorkoutDurationMilliseconds(createdAt, createdAt + 1), null)
+  assert.equal(recordedWorkoutDurationMilliseconds(createdAt, createdAt + 1_000), 1_000)
   assert.equal(recordedWorkoutDurationMilliseconds(createdAt, createdAt + 3 * 60 * 60 * 1000), 10_800_000)
   assert.equal(recordedWorkoutDurationMilliseconds(createdAt, createdAt + 3 * 60 * 60 * 1000 + 1), null)
   assert.equal(recordedWorkoutDurationMilliseconds(createdAt, undefined), null)
