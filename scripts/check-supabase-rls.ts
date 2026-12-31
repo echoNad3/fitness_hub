@@ -6,8 +6,8 @@ const schemaSql = `${await readFile('supabase/app_state.sql', 'utf8')}\n${await 
   .replace(/\s+/g, ' ')
   .toLowerCase()
 
-function requireSchemaRule(rule: string) {
-  if (!schemaSql.includes(rule.replace(/\s+/g, ' ').toLowerCase())) {
+function requireSchemaRule(rule: string, sql = schemaSql) {
+  if (!sql.includes(rule.replace(/\s+/g, ' ').toLowerCase())) {
     throw new Error(`Checked-in Supabase security rule is missing: ${rule}`)
   }
 }
@@ -19,8 +19,28 @@ for (const table of tables) {
 
 for (const table of tables) {
   requireSchemaRule(`on public.${table} for select using (auth.uid() = user_id);`)
+  // Deletion records are read-only to the client. Check the restricted function below.
+  if (table === 'app_recovery_deletions') continue
   requireSchemaRule(`on public.${table} for insert with check (auth.uid() = user_id);`)
   requireSchemaRule(`on public.${table} for update using (auth.uid() = user_id) with check (auth.uid() = user_id);`)
+}
+
+const migration = (await readFile('supabase/migrations/202612310001_atomic_recovery_deletion.sql', 'utf8'))
+  .replace(/\s+/g, ' ').toLowerCase()
+const remove = 'public.delete_recovery_copy_if_unchanged(uuid, text, jsonb)'
+for (const sql of [schemaSql, migration]) {
+  requireSchemaRule('revoke delete, truncate on public.app_recovery_snapshots from public, anon, authenticated;', sql)
+  requireSchemaRule('revoke insert, update, delete, truncate on public.app_recovery_deletions from public, anon, authenticated;', sql)
+  requireSchemaRule(`revoke all on function ${remove} from public, anon;`, sql)
+  requireSchemaRule(`grant execute on function ${remove} to authenticated;`, sql)
+  requireSchemaRule("returns boolean language plpgsql security definer set search_path = ''", sql)
+  requireSchemaRule('if p_user_id is null or auth.uid() is distinct from p_user_id then raise insufficient_privilege', sql)
+  requireSchemaRule('where user_id = p_user_id and id = p_id for update;', sql)
+  requireSchemaRule("p_expected->'data' is distinct from current_copy.data", sql)
+  requireSchemaRule('delete from public.app_recovery_snapshots where user_id = p_user_id and id = p_id;', sql)
+  if (/create policy [^;]* on public\.app_recovery_(?:deletions for (?:all|insert|update|delete)|snapshots for (?:all|delete))\b/.test(sql)) {
+    throw new Error('Recovery deletion must only be available through the verified owner operation.')
+  }
 }
 
 for (const table of tables) {
