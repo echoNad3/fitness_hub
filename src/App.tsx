@@ -138,6 +138,7 @@ type SessionExercise = {
   // the "Increase weight by?" prompt before any amount is chosen).
   increaseResolved?: boolean
   increaseDelta?: number
+  // Starting weight for today's decision, also captured on the first edit after Failed.
   increaseBase?: number
 }
 
@@ -672,6 +673,50 @@ function Icon({ name, size = 20 }: { name: string; size?: number }) {
     default:
       return null
   }
+}
+
+function WorkoutGuide({ active, icon, full, signed }: {
+  active: boolean
+  icon: string
+  full: string
+  signed: string
+}) {
+  const copy = useRef<HTMLSpanElement>(null)
+  useLayoutEffect(() => {
+    const text = copy.current!
+    const line = text.parentElement!
+    // Measure the actual system font on the open row only. Keep the streak intact
+    // and drop the icon before abbreviating a weight change.
+    const fit = () => {
+      line.removeAttribute('data-tight')
+      text.style.fontSize = ''
+      text.style.letterSpacing = ''
+      text.textContent = full
+      if (text.scrollWidth <= text.clientWidth) return
+      line.setAttribute('data-tight', '')
+      if (text.scrollWidth <= text.clientWidth) return
+      text.textContent = signed
+      if (text.scrollWidth > text.clientWidth) text.style.letterSpacing = '-0.035em'
+      if (text.scrollWidth > text.clientWidth && text.clientWidth > 0) {
+        text.style.fontSize = `${100 * (text.clientWidth - 1) / text.scrollWidth}%`
+      }
+    }
+    if (!active) {
+      text.textContent = full
+      return
+    }
+    fit()
+    const observer = new ResizeObserver(fit)
+    observer.observe(line)
+    return () => observer.disconnect()
+  }, [active, full, signed])
+
+  return (
+    <span className="ws-guide-line">
+      <Icon name={icon} size={18} />
+      <span ref={copy} />
+    </span>
+  )
 }
 
 // Password field with an eye toggle to reveal what's being typed. Used by every password entry
@@ -3764,6 +3809,7 @@ function App() {
     const displayReps = getExerciseReps(entry, variant)
     const previousStreak = getPreviousResultStreak(data, workout.id, session, group.id, variant.id)
     const previous = previousStreak.result ?? 'missing'
+    const guidance = resultGuidance(previousStreak, entry)
     const isExpanded = expandedGroupId === group.id
     const muscle = muscleColor(variant.category)
     const numLabel = String(index + 1).padStart(2, '0')
@@ -3819,13 +3865,18 @@ function App() {
               <button
                 className={`ws-guide ${guidanceClass(previous)}`}
                 type="button"
+                aria-label={guidance}
                 disabled={readOnly}
                 onClick={() =>
                   setPreviousDialog({ workoutId: workout.id, sessionId: session.id, groupId: group.id, variantId: variant.id })
                 }
               >
-                <Icon name={previous === 'success' ? (entry.increaseResolved ? 'check' : 'arrow-up') : previous === 'failure' ? 'repeat' : 'clock'} size={18} />
-                <span>{resultGuidance(previousStreak, entry)}</span>
+                <WorkoutGuide
+                  active={isExpanded && !readOnly}
+                  icon={previous === 'success' ? (entry.increaseResolved ? 'check' : 'arrow-up') : previous === 'failure' ? 'repeat' : 'clock'}
+                  full={guidance}
+                  signed={resultGuidance(previousStreak, entry, true)}
+                />
               </button>
 
               {showIncrease ? (
@@ -4551,9 +4602,16 @@ function App() {
   ) => {
     setData((current) => ({
       ...current,
-      sessions: current.sessions.map((session) =>
-        session.id === sessionId ? updateSessionEntry(session, groupId, variantId, updater(getEntry(session, groupId, variantId))) : session,
-      ),
+      sessions: current.sessions.map((session) => {
+        if (session.id !== sessionId) return session
+        const entry = getEntry(session, groupId, variantId)
+        const next = updater(entry)
+        if (next.weight !== entry.weight && next.increaseBase === undefined && session.finishedAt === undefined &&
+          getPreviousResultStreak(current, session.workoutId, session, groupId, variantId).result === 'failure') {
+          return updateSessionEntry(session, groupId, variantId, { ...next, increaseBase: entry.weight })
+        }
+        return updateSessionEntry(session, groupId, variantId, next)
+      }),
     }))
   }
 

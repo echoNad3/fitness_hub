@@ -152,7 +152,7 @@ test('ending early after the clock moves backwards keeps the result without inve
 test('only recorded results count, and an empty workout can be discarded', async ({ page }) => {
   await start(page)
   const active = page.locator('.ws-item.open')
-  await expect(active.locator('.ws-guide')).toContainText('No previous attempt')
+  await expect(active.locator('.ws-guide')).toHaveText('First attempt. Choose your weight.')
   await button(page, 'Increase weight').click()
   await button(page, 'End workout early').click()
   await button(page, 'Discard empty workout').click()
@@ -171,11 +171,31 @@ test('only recorded results count, and an empty workout can be discarded', async
   await button(page, 'Workout A').click()
   await expect(active.locator('.ws-weight')).toContainText('32 kg')
   await page.locator('.ws-item-head').filter({ hasText: 'Machine Row' }).click()
-  await expect(active.locator('.ws-guide')).toHaveText('Last attempt: failed. Repeat today.')
+  await expect(active.locator('.ws-guide')).toHaveText('Last attempt failed. Repeat today.')
   await active.locator('.ws-guide').click()
   await button(page, 'Clear last result').click()
   await expect(button(page, 'Clear result')).toBeVisible()
 })
+
+async function checkWorkoutGuide(page: Page, full: string) {
+  const guide = page.locator('.ws-item.open .ws-guide')
+  await expect(guide).toHaveAccessibleName(full)
+  await expect(guide).toHaveCSS('height', '48px')
+  // System fonts differ on Linux and Windows. Require the exact full label whenever it fits.
+  const fits = await guide.evaluate((el, label) => {
+    const probe = document.createElement('span')
+    probe.textContent = label
+    probe.style.cssText = 'position: absolute; width: max-content; white-space: nowrap; visibility: hidden'
+    el.append(probe)
+    const enoughRoom = probe.offsetWidth <= el.querySelector('.ws-guide-line')!.clientWidth
+    probe.remove()
+    return enoughRoom
+  }, full)
+  await expect(guide).toHaveText(fits ? full : full.replace('Increased by ', '+').replace('Decreased by ', '−'))
+  expect(await guide.evaluate(el => [el, ...el.querySelectorAll('span')].every(node =>
+    node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight,
+  ))).toBe(true)
+}
 
 test('applying or keeping a weight survives a restart and does not prompt twice', async ({ page }) => {
   await start(page)
@@ -188,14 +208,57 @@ test('applying or keeping a weight survives a restart and does not prompt twice'
   await button(page, 'Apply').click()
   await page.locator('.ws-item-head').filter({ hasText: 'Machine Row' }).click()
   await button(page, 'Keep weight').click()
-  await expect(active.locator('.ws-guide')).toHaveText('Weight kept.')
+  await expect(active.locator('.ws-guide')).toHaveText('Last attempt done. No increase.')
   await read(page)
   await page.reload()
   await button(page, /Resume workout/).click()
-  await expect(active.locator('.ws-guide')).toHaveText('Weight kept.')
+  await expect(active.locator('.ws-guide')).toHaveText('Last attempt done. No increase.')
   await page.locator('.ws-item-head').filter({ hasText: 'Incline Dumbbell Press' }).click()
-  await expect(active.locator('.ws-guide')).toHaveText('Increased by 1.25 kg.')
+  await checkWorkoutGuide(page, 'Last attempt done. Increased by 1.25 kg.')
   await expect(active.locator('.ws-weight')).toContainText('33.25 kg')
+})
+
+test('one-line streaks keep the full result and measure edits from the same weight after a restart', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  const active = page.locator('.ws-item.open')
+  const check = (text: string) => checkWorkoutGuide(page, text)
+  await start(page)
+  await check('First attempt. Choose your weight.')
+  for (let i = 0; i < 3; i++) {
+    if (i > 0) await button(page, 'Keep weight').click()
+    await active.getByRole('button', { name: 'Done', exact: true }).click()
+    await active.getByRole('button', { name: 'Failed', exact: true }).click()
+    await endEarly(page)
+    await button(page, /Start workout/).click()
+    await button(page, 'Workout A').click()
+  }
+  await check('Last 3 attempts done. Increase today.')
+  await button(page, 'Increase amount').click()
+  await button(page, 'Apply').click()
+  await check('Last 3 attempts done. Increased by 1.25 kg.')
+  await button(page, 'Decrease weight').click()
+  await check('Last 3 attempts done. No increase.')
+  await button(page, 'Decrease weight').click()
+  await check('Last 3 attempts done. Decreased by 1.25 kg.')
+  await page.addStyleTag({ content: 'html { font-size: 125% !important }' })
+  await check('Last 3 attempts done. Decreased by 1.25 kg.')
+  await page.locator('.ws-item-head').filter({ hasText: 'Machine Row' }).click()
+  await check('Last 3 attempts failed. Repeat today.')
+  await button(page, 'Decrease weight').click()
+  await check('Last 3 attempts failed. Decreased by 1.25 kg.')
+  if (page.viewportSize()!.width === 360) await expect(active.locator('.ws-guide')).toHaveText('Last 3 attempts failed. −1.25 kg.')
+  await read(page)
+  await page.reload()
+  await button(page, /Resume workout/).click()
+  await check('Last 3 attempts failed. Decreased by 1.25 kg.')
+  await button(page, 'Increase weight').click()
+  await check('Last 3 attempts failed. Repeat today.')
+  await active.locator('.ws-weight').click()
+  await page.getByRole('spinbutton').fill('47.50')
+  await button(page, 'Save').click()
+  await check('Last 3 attempts failed. Increased by 1.25 kg.')
+  await page.locator('.ws-item-head').filter({ hasText: 'Incline Dumbbell Press' }).click()
+  await check('Last 3 attempts done. Decreased by 1.25 kg.')
 })
 
 test('replacing a lift starts its own history and blank exercise drafts cannot be saved', async ({ page }) => {
@@ -216,7 +279,7 @@ test('replacing a lift starts its own history and blank exercise drafts cannot b
   await expect(name).toHaveAttribute('aria-invalid', 'true')
   await name.fill('Machine chest press')
   await button(page, 'Save changes').click()
-  await expect(active.locator('.ws-guide')).toContainText('No previous attempt')
+  await expect(active.locator('.ws-guide')).toHaveText('First attempt. Choose your weight.')
   await active.getByRole('button', { name: 'Done', exact: true }).click()
   await endEarly(page)
   await button(page, /Progress Stats/).click()

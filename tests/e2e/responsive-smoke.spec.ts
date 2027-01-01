@@ -417,7 +417,7 @@ test('home, dialogs, settings, and workout stay usable on phone layouts', async 
   await expectNoHorizontalOverflow(page)
 
   const attemptGuidance = page.locator('.ws-guide').first()
-  await expect(attemptGuidance).toContainText('No previous attempt.')
+  await expect(attemptGuidance).toHaveText('First attempt. Choose your weight.')
   await expect(attemptGuidance).toHaveCSS('min-height', '48px')
   await attemptGuidance.click()
   const attemptDialog = page.getByRole('dialog', { name: 'Last attempt' })

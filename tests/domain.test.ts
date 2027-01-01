@@ -34,22 +34,32 @@ test('baseline guidance never inflates a streak of logged results', () => {
   assert.deepEqual(resultStreak(['success', 'failure'], 'success'), { result: 'success', count: 1 })
 })
 
-test('result guidance adds a multiplier and plural only from the second matching result', () => {
-  assert.equal(resultGuidance({ result: undefined, count: 0 }), "No previous attempt. Choose today's weight.")
-  assert.equal(resultGuidance({ result: 'success', count: 1 }), 'Last attempt: done. Increase today.')
-  assert.equal(resultGuidance({ result: 'success', count: 3 }), 'Last attempts: done x3. Increase today.')
-  assert.equal(resultGuidance({ result: 'failure', count: 1 }), 'Last attempt: failed. Repeat today.')
-  assert.equal(resultGuidance({ result: 'failure', count: 2 }), 'Last attempts: failed x2. Repeat today.')
+test('result guidance counts the streak only from the second matching result', () => {
+  assert.equal(resultGuidance({ result: undefined, count: 0 }), 'First attempt. Choose your weight.')
+  assert.equal(resultGuidance({ result: 'success', count: 1 }), 'Last attempt done. Increase today.')
+  assert.equal(resultGuidance({ result: 'success', count: 3 }), 'Last 3 attempts done. Increase today.')
+  assert.equal(resultGuidance({ result: 'failure', count: 1 }), 'Last attempt failed. Repeat today.')
+  assert.equal(resultGuidance({ result: 'failure', count: 2 }), 'Last 2 attempts failed. Repeat today.')
 })
 
 test('weight guidance follows the decision and any later manual adjustment', () => {
   const done = { result: 'success' as const, count: 2 }
   const choice = { weight: 33.25, increaseBase: 32, increaseResolved: true }
-  assert.equal(resultGuidance(done, choice), 'Increased by 1.25 kg.')
-  assert.equal(resultGuidance(done, { ...choice, weight: 32 }), 'Weight kept.')
-  assert.equal(resultGuidance(done, { ...choice, weight: 30.75 }), 'Decreased by 1.25 kg.')
-  assert.equal(resultGuidance(done, { ...choice, increaseBase: undefined }), 'Weight set.')
-  assert.equal(resultGuidance(done, { ...choice, increaseResolved: false }), 'Last attempts: done x2. Increase today.')
+  assert.equal(resultGuidance(done, choice), 'Last 2 attempts done. Increased by 1.25 kg.')
+  assert.equal(resultGuidance(done, { ...choice, weight: 32 }), 'Last 2 attempts done. No increase.')
+  assert.equal(resultGuidance(done, { ...choice, weight: 30.75 }), 'Last 2 attempts done. Decreased by 1.25 kg.')
+  assert.equal(resultGuidance(done, { ...choice, increaseBase: undefined }), 'Last 2 attempts done. Weight set.')
+  assert.equal(resultGuidance(done, { ...choice, increaseResolved: false }), 'Last 2 attempts done. Increase today.')
+  assert.equal(resultGuidance(done, choice, true), 'Last 2 attempts done. +1.25 kg.')
+})
+
+test('after a failed streak the net change replaces Repeat today until the starting weight is restored', () => {
+  const failed = { result: 'failure' as const, count: 12 }
+  const entry = { weight: 29.5, increaseBase: 30.75 }
+  assert.equal(resultGuidance(failed, entry), 'Last 12 attempts failed. Decreased by 1.25 kg.')
+  assert.equal(resultGuidance(failed, entry, true), 'Last 12 attempts failed. −1.25 kg.')
+  assert.equal(resultGuidance(failed, { ...entry, weight: 30.75 }), 'Last 12 attempts failed. Repeat today.')
+  assert.equal(resultGuidance(failed, { ...entry, weight: 154.5 }), 'Last 12 attempts failed. Increased by 123.75 kg.')
 })
 
 test('auto-advance chooses the next unfinished exercise only', () => {

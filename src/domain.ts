@@ -36,25 +36,21 @@ export function resultStreak(
 export function resultGuidance(
   streak: WorkoutResultStreak,
   entry?: { weight: number; increaseResolved?: boolean; increaseBase?: number },
+  signedChange = false,
 ) {
-  if (!streak.result) {
-    return "No previous attempt. Choose today's weight."
-  }
-
-  const multiplier = streak.count >= 2 ? ` x${streak.count}` : ''
-  const attemptWord = streak.count >= 2 ? 'attempts' : 'attempt'
-
-  if (streak.result === 'success' && entry?.increaseResolved) {
-    // Older open sessions did not save the starting weight.
-    if (entry.increaseBase === undefined) return 'Weight set.'
-    const change = Math.round(entry.weight * 100) - Math.round(entry.increaseBase * 100)
-    if (!change) return 'Weight kept.'
-    return `${change > 0 ? 'Increased' : 'Decreased'} by ${Math.abs(change) / 100} kg.`
-  }
-
-  return streak.result === 'success'
-    ? `Last ${attemptWord}: done${multiplier}. Increase today.`
-    : `Last ${attemptWord}: failed${multiplier}. Repeat today.`
+  if (!streak.result) return 'First attempt. Choose your weight.'
+  const done = streak.result === 'success'
+  const attempts = streak.count > 1 ? `${streak.count} attempts` : 'attempt'
+  const previous = `Last ${attempts} ${done ? 'done' : 'failed'}.`
+  if (done && !entry?.increaseResolved) return `${previous} Increase today.`
+  // Older sessions can have a saved decision without a starting weight.
+  if (entry?.increaseBase === undefined) return `${previous} ${done ? 'Weight set.' : 'Repeat today.'}`
+  const change = Math.round(entry.weight * 100) - Math.round(entry.increaseBase * 100)
+  if (!change) return `${previous} ${done ? 'No increase.' : 'Repeat today.'}`
+  const direction = signedChange
+    ? (change > 0 ? '+' : '−')
+    : (change > 0 ? 'Increased by ' : 'Decreased by ')
+  return `${previous} ${direction}${Math.abs(change) / 100} kg.`
 }
 
 // The next unfinished item after the current one, in display order (used by auto-advance).
