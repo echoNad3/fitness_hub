@@ -846,12 +846,28 @@ test('a saved result hidden by an old swap opens in the right History row', asyn
   await page.reload()
   await page.getByRole('button', { name: /Progress Stats/ }).click()
   await page.getByRole('button', { name: /Cable Fly/ }).click()
-  await page.locator('.progress-latest-attempt').click()
+  await expect(page.locator('.progress-chart, .progress-latest-attempt')).toHaveCount(0)
+  await expect(page.locator('.progress-empty-chart')).toBeVisible()
+  await page.locator('.progress-attempt-list button').click()
   await expect(page.locator('.ws-item.open .ws-name')).toHaveText('Cable Fly')
   await expect(page.locator('.ws-item.open .ws-item-head')).toContainText('Failed')
   await expect(page.locator('.ws-item.open')).toContainText('8.75 kg')
   await expect(page.locator('.ws-item.open')).toBeInViewport({ ratio: 1 })
 })
+
+// Inspect the rendered stroke itself. Its vertices correspond to the Done sessions, in order.
+async function chartVertices(page: Page) {
+  const chart = page.locator('.progress-chart')
+  await chart.scrollIntoViewIfNeeded()
+  return chart.locator('.progress-series-path').evaluate(path => {
+    const matrix = (path as SVGPathElement).getScreenCTM()!
+    return path.getAttribute('d')!.trim().split(/[ML]/).slice(1).map(pair => {
+      const [x, y] = pair.trim().split(/[\s,]+/).map(Number)
+      const screen = new DOMPoint(x, y).matrixTransform(matrix)
+      return { x: screen.x, y: screen.y, svgX: x }
+    })
+  })
+}
 
 test('progress keeps load and estimated 1RM attempts aligned on phone layouts', async ({ page }, testInfo) => {
   await page.evaluate(async () => {
@@ -930,11 +946,15 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await page.getByRole('button', { name: /Progress Stats and exercises/ }).click()
 
   await expect(page.getByRole('heading', { name: 'Progress', exact: true })).toBeVisible()
-  const [summaryBox, listBox] = await Promise.all([
+  const strength = page.locator('.strength-trend')
+  await expect(strength.getByRole('heading', { name: 'Strength trend' })).toBeVisible()
+  const [summaryBox, strengthBox, listBox] = await Promise.all([
     page.locator('.progress-summary').boundingBox(),
+    strength.boundingBox(),
     page.locator('.progress-list').boundingBox(),
   ])
-  expect(summaryBox!.y).toBeLessThan(listBox!.y)
+  expect(summaryBox!.y + summaryBox!.height).toBeLessThan(strengthBox!.y)
+  expect(strengthBox!.y + strengthBox!.height).toBeLessThan(listBox!.y)
   expect((await page.locator('.progress-period').boundingBox())!.y).toBeLessThan(summaryBox!.y)
   const heading = await page.locator('.page-head').boundingBox()
   const period = await page.locator('.progress-period').boundingBox()
@@ -948,17 +968,27 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   const press = list.getByRole('button', { name: /Incline Dumbbell Press/ })
   const fly = list.getByRole('button', { name: /Cable Fly/ })
   const back = page.getByRole('button', { name: 'Back to Progress' })
-  await expect(page.locator('.progress-exercise-trigger, .progress-chart')).toHaveCount(0)
-  await expect(list.locator('.progress-row')).toHaveText(['Incline Dumbbell Press', 'Cable Fly', 'Machine Row'])
-  await expect(list.locator('.progress-preview')).toHaveCount(3)
-  await expect(press.getByRole('img')).toHaveAccessibleName('36 kg per hand · Failed')
+  await expect(page.locator('.progress-exercise-trigger, .progress-chart circle, .progress-preview circle')).toHaveCount(0)
+  await expect(strength.locator('.progress-chart')).toHaveCount(1)
+  await expect(strength.locator('.progress-y-label').filter({ hasText: /^100%$/ })).toBeVisible()
+  await expect(strength.locator('.progress-area')).toHaveCount(1)
+  await strength.getByRole('button', { name: 'How strength trend works' }).click()
+  const info = page.getByRole('dialog')
+  await expect(info).toContainText('100%')
+  await expect(info).toContainText('Done')
+  await page.keyboard.press('Escape')
+  await expect(info).toHaveCount(0)
+  await expect(list.locator('.progress-row > span:first-child')).toHaveText(['Incline Dumbbell Press', 'Cable Fly', 'Machine Row'])
+  await expect(list.locator('.progress-preview')).toHaveCount(1)
+  await expect(press.locator('.progress-preview .progress-area')).toHaveCount(1)
+  await expect(press.getByRole('img')).toHaveAccessibleName('34 kg per hand · Done')
   await expect(fly.getByRole('img')).toHaveAccessibleName('9 kg · Done')
   await expectNoHorizontalOverflow(page)
   await page.screenshot({ path: testInfo.outputPath('progress-list.png'), fullPage: true })
   await press.click()
   await expect(page.getByRole('heading', { name: 'Incline Dumbbell Press' })).toBeVisible()
   const count = page.locator('.progress-context')
-  await expect(count).toHaveText('3 attempts')
+  await expect(count).toHaveText('2 of 3 attempts done')
   await expect(page.getByRole('button', { name: 'All history' })).toHaveAttribute('aria-pressed', 'true')
   const [range, measure, label, plot] = await Promise.all([
     page.locator('.progress-period').boundingBox(), page.locator('.progress-measure').boundingBox(),
@@ -971,74 +1001,73 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await expect(count).toHaveCSS('color', await page.locator('h1').evaluate(el => getComputedStyle(el).color))
   await expect(count).toHaveCSS('font-size', await page.locator('.progress-measure button').first().evaluate(el => getComputedStyle(el).fontSize))
   await page.getByRole('button', { name: 'Last 3 months' }).click()
-  await expect(count).toHaveText('2 attempts')
-  await expect(page.locator('.progress-point')).toHaveCount(2)
+  await expect(count).toHaveText('1 of 2 attempts done')
+  await expect(page.locator('.progress-empty-chart')).toBeVisible()
+  await expect(page.locator('.progress-chart')).toHaveCount(0)
   await page.getByRole('button', { name: 'All history' }).click()
-  await expect(count).toHaveText('3 attempts')
-  const styles = await page.locator('.progress-point').evaluateAll(nodes => nodes.map(node => {
-    const { fill, stroke } = getComputedStyle(node)
-    return { fill, stroke }
-  }))
-  expect(styles[0].fill).toBe(styles[0].stroke)
-  expect(styles[2].stroke).toBe(styles[0].stroke)
-  expect(styles[2].fill).not.toBe(styles[2].stroke)
+  await expect(count).toHaveText('2 of 3 attempts done')
   await expect(page.locator('.progress-series-path')).toHaveCount(1)
-  await expect(page.locator('.progress-point')).toHaveCount(3)
-  await expect(page.locator('.progress-point.failed')).toHaveCount(1)
-  await expect(page.locator('.progress-latest-attempt')).toContainText('36 kg per hand')
+  await expect(page.locator('.progress-chart circle')).toHaveCount(0)
+  await expect(page.locator('.progress-area')).toHaveAttribute('fill', /^url\(#/)
   await expect(page.getByText('+4 kg', { exact: true })).toHaveCount(0)
   await expectNoHorizontalOverflow(page)
   await expect(page.locator('.progress-point-control, .progress-nav-button')).toHaveCount(0)
-  await expect(page.getByRole('img', { name: /3 attempts: 2 done, 1 failed/ })).toBeVisible()
-  await expect(page.locator('.progress-latest-attempt')).toContainText('36 kg per hand · Failed')
-  await expect(page.locator('.progress-latest-attempt')).not.toContainText('8 reps')
-  await page.locator('.progress-point').nth(1).click()
-  const selectedDate = (await page.locator('.progress-point title').nth(1).textContent())!.split(' · ')[0]
-  await expect(page.locator('.progress-latest-main > small')).toHaveText(`Selected attempt · ${selectedDate}`)
-  await expect(page.locator('.progress-latest-attempt')).toContainText('34 kg per hand · Done')
+  const latest = page.locator('.progress-latest-attempt')
+  await expect(latest).toContainText('34 kg per hand · Done')
+  await expect(latest).not.toContainText('8 reps')
+  const vertices = await chartVertices(page)
+  expect(vertices).toHaveLength(2)
+  const [first, last] = vertices
+  await page.mouse.click(first.x, first.y)
+  await expect(latest).toContainText('32 kg per hand · Done')
+  const date = await page.locator('.progress-latest-main time').textContent()
+  await expect(page.locator('.progress-latest-main > small')).toHaveText(`Selected attempt · ${date}`)
+  await expect(page.locator('.progress-tooltip')).toContainText(`${date} · 32 kg`)
   await expect(page.locator('.progress-period-change')).toHaveCount(0)
-  const firstPoint = await page.locator('.progress-point').first().boundingBox()
-  const lastPoint = await page.locator('.progress-point.failed').boundingBox()
-  await page.mouse.move(firstPoint!.x, firstPoint!.y)
+  await page.mouse.move(first.x, first.y)
   await page.mouse.down()
-  await page.mouse.move(lastPoint!.x, firstPoint!.y, { steps: 6 })
-  await expect(page.locator('.progress-latest-attempt')).toContainText('36 kg per hand · Failed')
+  await page.mouse.move(last.x, first.y, { steps: 6 })
+  await expect(latest).toContainText('34 kg per hand · Done')
   await page.mouse.up()
-  await expect(page.locator('.progress-latest-attempt')).toContainText('36 kg per hand · Failed')
-  await page.getByText('View previous attempts').click()
-  await expect(page.locator('.progress-attempt-list button')).toHaveCount(2)
-  await expect(page.locator('.progress-attempt-list button').first()).toContainText('34 kg per hand')
+  await expect(latest).toContainText('34 kg per hand · Done')
+  await page.getByText('View all 3 attempts').click()
+  const attempts = page.locator('.progress-attempt-list button')
+  await expect(attempts).toHaveCount(3)
+  await expect(attempts.locator('em')).toHaveText(['Failed', 'Done', 'Done'])
+  await expect(attempts.locator('small')).toHaveText(['36 kg per hand', '34 kg per hand', '32 kg per hand'])
   await page.evaluate(async () => window.scrollTo(0, 0))
   await page.screenshot({ path: testInfo.outputPath('progress.png'), fullPage: true })
 
   await page.getByRole('button', { name: 'Estimated 1RM' }).click()
-  await expect(page.locator('.progress-point')).toHaveCount(3)
-  await expect(page.locator('.progress-point.failed')).toHaveCount(1)
-  await expect(page.locator('.progress-latest-attempt')).toContainText('44.4 kg per hand · Failed')
-  await expect(page.locator('.progress-latest-attempt')).not.toContainText('36 kg per hand')
-  await page.getByText('View previous attempts').click()
-  await expect(page.locator('.progress-attempt-list button').first()).toContainText('42 kg per hand')
+  expect(await chartVertices(page)).toHaveLength(2)
+  await expect(page.locator('.progress-chart circle')).toHaveCount(0)
+  await expect(latest).toContainText('42 kg per hand · Done')
+  await expect(latest).not.toContainText('36 kg per hand')
+  await page.getByText('View all 3 attempts').click()
+  await expect(attempts.locator('small')).toHaveText(['44.4 kg per hand', '42 kg per hand', '38.6 kg per hand'])
   await expectNoHorizontalOverflow(page)
   await page.screenshot({ path: testInfo.outputPath('progress-estimated-1rm.png'), fullPage: true })
 
   await back.click()
   await fly.click()
-  await expect(page.locator('.progress-chart')).toHaveCount(1)
-  await expect(page.locator('.progress-point')).toHaveCount(1)
-  const latestDate = (await page.locator('.progress-point title').textContent())!.split(' · ')[0]
-  await expect(page.locator('.progress-latest-main > small')).toHaveText(`Latest attempt · ${latestDate}`)
-  await expect(count).toHaveText('1 attempt')
+  await expect(page.locator('.progress-empty-chart')).toBeVisible()
+  await expect(page.locator('.progress-chart')).toHaveCount(0)
+  const latestDate = await page.locator('.progress-latest-main time').textContent()
+  await expect(page.locator('.progress-latest-main > small')).toHaveText(`Last completed · ${latestDate}`)
+  await expect(count).toHaveText('1 attempt done')
   await expect(page.locator('.progress-latest-attempt')).toContainText('12.3 kg total')
-  await expect(page.getByText('View previous attempts')).toHaveCount(0)
+  await expect(page.locator('.progress-attempts')).toHaveCount(0)
 
   await back.click()
 
   await page.getByRole('button', { name: 'Last 3 months' }).click()
   await expect(page.locator('.hist-stat strong').first()).toHaveText('3')
+  await expect(strength.locator('.progress-chart')).toHaveCount(0)
+  await expect(press.locator('.progress-preview')).toHaveCount(0)
   await expect(fly.locator('.progress-preview')).toHaveCount(0)
   await press.click()
-  await expect(page.locator('.progress-point')).toHaveCount(2)
-  await expect(page.locator('.progress-series-path')).toHaveCount(1)
+  await expect(count).toHaveText('1 of 2 attempts done')
+  await expect(page.locator('.progress-empty-chart')).toBeVisible()
 
   await back.click()
   await fly.click()
@@ -1046,7 +1075,8 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await expect(page.getByRole('img', { name: /No attempts in this range/ })).toBeVisible()
   await expect(page.locator('.progress-empty-chart')).toContainText('No attempts in this range.')
   await page.getByRole('button', { name: 'Show all history' }).click()
-  await expect(page.locator('.progress-point')).toHaveCount(1)
+  await expect(count).toHaveText('1 attempt done')
+  await expect(latest).toContainText('12.3 kg total')
   await back.click()
   await page.getByRole('button', { name: 'Last 3 months' }).click()
   await expect(page.locator('.hist-stat strong').first()).toHaveText('3')
@@ -1058,8 +1088,9 @@ test('progress keeps load and estimated 1RM attempts aligned on phone layouts', 
   await expect(list).toBeVisible()
   await press.click()
   await expect(page.getByRole('button', { name: 'Estimated 1RM' })).toHaveAttribute('aria-pressed', 'true')
-  await expect(page.locator('.progress-point')).toHaveCount(2)
-  await page.locator('.progress-latest-attempt').click()
+  await expect(count).toHaveText('1 of 2 attempts done')
+  await page.getByText('View all 2 attempts').click()
+  await attempts.first().click()
   await expect(page.locator('.ws-screen')).toBeVisible()
   await expect(page.locator('.ws-item.open .ws-name')).toHaveText('Incline Dumbbell Press')
   await expect(page.locator('.ws-item.open .ws-item-head')).toContainText('Failed')
@@ -1088,8 +1119,8 @@ test('short screens keep dialogs and the sticky period clear of system bars', as
   await expect.poll(async () => (await page.locator('.progress-period').boundingBox())!.y).toBeCloseTo(top + 8, 0)
 })
 
-test('dragging a crowded chart always selects a visible dot in both measures', async ({ page }) => {
-  await page.evaluate(() => {
+test('dragging a crowded chart skips failed attempts in both measures', async ({ page }) => {
+  const expectedDate = await page.evaluate(() => {
     const now = Date.now()
     const id = 'incline-db-chest-press'
     const sessions = [110, 82, 61, 35, 34, 20, 1].map((days, index) => {
@@ -1101,6 +1132,7 @@ test('dragging a crowded chart always selects a visible dot in both measures', a
       }
     })
     localStorage.setItem('fitness-hub-v1', JSON.stringify({ sessions }))
+    return new Date(sessions[4].createdAt).toISOString()
   })
   await page.reload()
   await page.getByRole('button', { name: /Progress Stats/ }).click()
@@ -1109,33 +1141,31 @@ test('dragging a crowded chart always selects a visible dot in both measures', a
   for (const name of ['Logged weight', 'Estimated 1RM']) {
     await page.getByRole('button', { name }).click()
     const chart = page.locator('.progress-chart')
-    await expect(chart).toHaveAttribute('aria-label', /7 attempts: 6 done, 1 failed/)
-    const dots = chart.locator('.progress-point')
-    await expect(dots).toHaveCount(6)
-    // The path still contains the failed attempt one day before the next visible dot.
-    const target = await chart.locator('path').evaluate(path => {
-      const [x, y] = path.getAttribute('d')!.split(/\s*L\s*/)[3].split(' ').map(Number)
-      const point = new DOMPoint(x, y).matrixTransform((path as SVGPathElement).getScreenCTM()!)
-      return { x: point.x, y: point.y }
-    })
+    await expect(page.locator('.progress-context')).toHaveText('6 of 7 attempts done')
+    await expect(chart.locator('circle')).toHaveCount(0)
+    const points = await chartVertices(page)
+    expect(points).toHaveLength(6)
+    // End the drag on the date of the failure, one day before the fourth Done.
+    const target = points[3]
+    const dayWidth = (points[5].x - points[0].x) / 109
     for (const dx of [-50, -20, 0]) {
       await session.send('Input.dispatchTouchEvent', {
-        type: dx === -50 ? 'touchStart' : 'touchMove', touchPoints: [{ x: target.x + dx, y: target.y }],
+        type: dx === -50 ? 'touchStart' : 'touchMove', touchPoints: [{ x: target.x + dx - dayWidth, y: target.y }],
       })
     }
     await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
     const cursor = chart.locator('.progress-selection')
     await expect(cursor).toHaveCount(1)
-    expect(await cursor.getAttribute('x1')).toBe(await dots.nth(3).getAttribute('cx'))
-    const date = (await dots.nth(3).locator('title').textContent())!.split(' · ')[0]
-    await expect(page.locator('.progress-latest-main > small')).toHaveText(`Selected attempt · ${date}`)
+    await expect(cursor).toHaveAttribute('x1', String(target.svgX))
+    await expect(page.locator('.progress-latest-main time')).toHaveAttribute('datetime', expectedDate)
+    await expect(page.locator('.progress-latest-main > small')).toContainText('Selected attempt')
     await page.locator('.progress-attempts summary').click()
-    await expect(page.locator('.progress-attempt-list button')).toHaveCount(6)
+    await expect(page.locator('.progress-attempt-list button')).toHaveCount(7)
     await expect(page.locator('.progress-attempt-list .result-failed')).toHaveCount(1)
   }
 })
 
-test('empty clicks and selections keep all 28 progress dots in place', async ({ page }) => {
+test('empty clicks and selections preserve the Done-only stroke for 28 alternating results', async ({ page }) => {
   await page.setViewportSize({ width: 1250, height: 890 })
   await page.evaluate(() => {
     const now = Date.now()
@@ -1154,20 +1184,27 @@ test('empty clicks and selections keep all 28 progress dots in place', async ({ 
   await page.reload()
   await page.getByRole('button', { name: /Progress Stats/ }).click()
   await page.getByRole('button', { name: /Incline Dumbbell Press/ }).click()
-  const dots = page.locator('.progress-chart .progress-point')
-  await expect(dots).toHaveCount(28)
-  const geometry = () => dots.evaluateAll(nodes => nodes.map(dot => ['cx', 'cy', 'r'].map(key => dot.getAttribute(key))))
-  const before = await geometry()
-  const point = await dots.nth(12).boundingBox()
+  await expect(page.locator('.progress-context')).toHaveText('14 of 28 attempts done')
+  const chart = page.locator('.progress-chart')
+  await expect(chart.locator('circle')).toHaveCount(0)
+  const before = await chartVertices(page)
+  expect(before).toHaveLength(14)
+  const point = before[6]
   const latest = page.locator('.progress-latest-attempt')
-  await page.mouse.click(point!.x + point!.width / 2, point!.y + point!.height + 5)
-  await expect(latest).toContainText('Latest attempt')
-  await dots.nth(12).click()
+  await page.mouse.click(point.x, point.y + 48)
+  await expect(latest).toContainText('Last completed')
+  await expect(chart.locator('.progress-tooltip')).toHaveCount(0)
+  await page.mouse.click(point.x, point.y)
   await expect(latest).toContainText('31 kg per hand · Done')
-  await page.mouse.click(point!.x + 80, point!.y + 60)
+  await page.mouse.click(point.x + 80, point.y + 60)
   await expect(latest).toContainText('31 kg per hand · Done')
-  expect(await geometry()).toEqual(before)
+  expect(await chartVertices(page)).toEqual(before)
+  await chart.press('ArrowRight')
+  await expect(chart.locator('.progress-selection')).toHaveAttribute('x1', String(before[7].svgX))
+  await chart.press('ArrowLeft')
+  await expect(chart.locator('.progress-selection')).toHaveAttribute('x1', String(point.svgX))
   await page.getByRole('button', { name: 'Estimated 1RM' }).click()
-  await expect(dots).toHaveCount(28)
+  expect(await chartVertices(page)).toHaveLength(14)
+  await expect(latest).toContainText('38.3 kg per hand · Done')
   await expect(latest).not.toContainText(/[+−]|No change/)
 })

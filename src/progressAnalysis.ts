@@ -127,7 +127,8 @@ const PERIOD_MILLISECONDS: Record<Exclude<ProgressPeriod, 'all'>, number> = {
   '1-year': 365 * 24 * 60 * 60 * 1000,
 }
 
-const WEEK_MILLISECONDS = 7 * 24 * 60 * 60 * 1000
+const DAY_MILLISECONDS = 24 * 60 * 60 * 1000
+const WEEK_MILLISECONDS = 7 * DAY_MILLISECONDS
 const roundAnalysisValue = (value: number) => Math.round(value * 100) / 100
 
 export function totalExerciseLoad(weight: number, _perHand: boolean) {
@@ -147,7 +148,7 @@ function progressCutoff(period: ProgressPeriod, now: number) {
 }
 
 // The list already has chronological, program-scoped loads with future attempts excluded.
-// Reuse those points for range changes and convert only the open chart to estimated 1RM.
+// Reuse those points for range changes, the strength trend and the open exercise chart.
 export function progressInRange(series: ProgressSeries, period: ProgressPeriod, now: number) {
   if (period === 'all') return series
   const cutoff = progressCutoff(period, now)
@@ -163,6 +164,58 @@ export function estimatedSeries(loads: ProgressSeries) {
     if (value !== null) points.push({ ...point, value })
   }
   return points.length ? { ...loads, points } : undefined
+}
+
+type StrengthPoint = { createdAt: number; value: number }
+
+export function buildStrengthTrend(loads: readonly ProgressSeries[], period: ProgressPeriod, now: number) {
+  const cutoff = progressCutoff(period, now)
+  const lifts: { successes: StrengthPoint[]; index: number }[] = []
+  let first = Infinity
+  let last = -Infinity
+  for (const series of loads) {
+    const successes: StrengthPoint[] = []
+    let perHand: boolean | undefined
+    for (const point of series.points) {
+      const { createdAt } = point
+      if (point.result !== 'success' || createdAt < cutoff || createdAt > now || !Number.isFinite(createdAt)) continue
+      const value = estimateOneRepMax(point.load, point.reps)
+      if (value === null || value <= 0 || !Number.isFinite(value)) continue
+      if (perHand !== undefined && point.perHand !== perHand) {
+        successes.length = 0
+        break
+      }
+      perHand = point.perHand
+      successes.push({ createdAt, value })
+    }
+    if (successes.length < 2) continue
+    const start = successes[0].createdAt
+    const end = successes[successes.length - 1].createdAt
+    if (new Date(start).toDateString() === new Date(end).toDateString()) continue
+    first = Math.min(first, start)
+    last = Math.max(last, end)
+    lifts.push({ successes, index: 0 })
+  }
+
+  const points: StrengthPoint[] = []
+  if (!lifts.length) return { liftCount: 0, points }
+  // Keep the first sample at 100% even if several attempts have the same timestamp.
+  points.push({ createdAt: first, value: 100 })
+  function sample(createdAt: number) {
+    let total = 0
+    for (const lift of lifts) {
+      // New lifts stay at their baseline until they change. Gaps carry the last success.
+      const { successes } = lift
+      while (lift.index + 1 < successes.length && successes[lift.index + 1].createdAt <= createdAt) lift.index++
+      total += successes[lift.index].value / successes[0].value
+    }
+    points.push({ createdAt, value: 100 * total / lifts.length })
+  }
+  // Bound very long histories and replace a sample within two days of the final result.
+  const interval = WEEK_MILLISECONDS * Math.ceil((last - first) / WEEK_MILLISECONDS / 1024)
+  for (let t = first + interval; t < last - 2 * DAY_MILLISECONDS; t += interval) sample(t)
+  sample(last)
+  return { liftCount: lifts.length, points }
 }
 
 export type ProgressStats = {

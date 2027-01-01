@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { buildPlot } from '../src/progressPlot.ts'
 import { loadProgressPreferences, saveProgressPreferences } from '../src/progressPreferences.ts'
 import {
   buildProgressSeries,
   buildProgressStats,
+  buildStrengthTrend,
   estimatedSeries,
   estimateOneRepMax,
   progressInRange,
@@ -13,6 +15,17 @@ import {
 
 const DAY = 24 * 60 * 60 * 1000
 const NOW = Date.UTC(2026, 7, 1)
+
+test('the 100% label remains legible even with very large gains and drops', () => {
+  for (const values of [[100, 85, 1100], [100, 100], [100, 100.01], [100, 10, 290]]) {
+    const plot = buildPlot(values.map((value, i) => ({ value, createdAt: NOW + i * DAY })), true)
+    assert.ok(plot.ticks.includes(100))
+    for (let i = 1; i < plot.ticks.length; i++) {
+      assert.ok(plot.y(plot.ticks[i - 1]) - plot.y(plot.ticks[i]) >= 16)
+    }
+    assert.ok(values.every(value => plot.y(value) <= plot.bottom && plot.y(value) >= plot.top))
+  }
+})
 
 test('Progress preferences survive navigation, reject invalid values, and reset for another active plan', () => {
   const values = new Map<string, string>()
@@ -101,6 +114,72 @@ test('filtering indexed loads matches rebuilding each chart and leaves all attem
   assert.equal(estimatedSeries(progressInRange(loads, '3-months', NOW + DAY)!), undefined)
   assert.equal(progressInRange(loads, '3-months', NOW + 100 * DAY), undefined)
   assert.deepEqual(loads.points.map(p => p.sessionId), ['older', 'boundary', 'bad-reps'])
+})
+
+function lift(...sessions: ReturnType<typeof session>[]) {
+  return buildProgressSeries(templates, sessions, { metric: 'load', period: 'all', now: NOW + DAY })[0]
+}
+
+test('strength averages relative changes equally, carrying each latest success through gaps', () => {
+  const press = lift(
+    session('first', 30, 75, 10, 'success'), // 100 kg estimated 1RM
+    session('peak', 28, 150, 1, 'success'),
+    session('latest', 23, 100, 8, 'success'), // less than the peak
+    session('failed', 9, 180, 1, 'failure'),
+  )
+  const curl = { ...lift(session('start', 14, 10, 1, 'success'), session('end', 1, 8, 1, 'success')), exerciseId: 'curl' }
+  const loads = [press, curl]
+  const before = structuredClone(loads)
+  // The late starter contributes 100% until it changes. The final day replaces a nearby weekly sample.
+  const middle = 111.73 // Mean of 123.46% for the press and 100% for the curl
+  const trend = buildStrengthTrend(loads, 'all', NOW)
+  assert.equal(trend.liftCount, 2)
+  assert.deepEqual(trend.points.map(p => (NOW - p.createdAt) / DAY), [30, 23, 16, 9, 1])
+  assert.deepEqual(trend.points.map(p => Number(p.value.toFixed(2))), [100, middle, middle, middle, 101.73])
+  assert.deepEqual(loads, before)
+})
+
+test('strength rebases at the inclusive cutoff and skips failures, zero, invalid reps and future attempts', () => {
+  const loads = [lift(
+    session('older', 91, 20, 1, 'success'),
+    session('cutoff', 90, 40, 1, 'success'),
+    session('later', 4, 50, 1, 'success'),
+    session('failed', 3, 80, 1, 'failure', false),
+    session('zero', 2, 0, 1, 'success', false),
+    session('invalid', 1, 100, 31, 'success', false),
+    session('future', -1, 150, 1, 'success'),
+  )]
+  const recent = buildStrengthTrend(loads, '3-months', NOW)
+  assert.deepEqual(recent.points[0], { createdAt: NOW - 90 * DAY, value: 100 })
+  assert.deepEqual(recent.points.at(-1), { createdAt: NOW - 4 * DAY, value: 125 })
+  assert.equal(buildStrengthTrend(loads, 'all', NOW).points.at(-1)?.value, 250)
+  assert.deepEqual(buildStrengthTrend(loads, '3-months', NOW + 1), { liftCount: 0, points: [] })
+})
+
+test('strength needs two local days of positive Done attempts with a consistent weight type', () => {
+  const midnight = new Date(2026, 6, 15).getTime()
+  const at = (createdAt: number, weight: number) => ({ ...session(String(createdAt), 0, weight, 1, 'success'), createdAt })
+  const sameDay = lift(at(midnight, 25), at(midnight + DAY - 1, 30))
+  const mixed = lift(at(midnight, 25), session('total', 2, 50, 1, 'success', false), session('again', 1, 26, 1, 'success'))
+  const zero = lift(at(midnight, 0), at(midnight + DAY, 0))
+  assert.deepEqual(buildStrengthTrend([sameDay, mixed, zero], 'all', NOW), { liftCount: 0, points: [] })
+  const crossing = lift(at(midnight - 1, 25), at(midnight, 30))
+  assert.deepEqual(buildStrengthTrend([crossing], 'all', NOW).points, [
+    { createdAt: midnight - 1, value: 100 }, { createdAt: midnight, value: 120 },
+  ])
+})
+
+test('strength starts at 100 even for tied times and keeps both ends of exceptionally long histories', () => {
+  const loads = [lift(
+    { ...session('start', 0, 50, 1, 'success'), createdAt: 1 },
+    { ...session('same-time', 0, 60, 1, 'success'), createdAt: 1 },
+    session('today', 0, 40, 1, 'success'),
+  )]
+  const { points } = buildStrengthTrend(loads, 'all', NOW)
+  assert.deepEqual(points[0], { createdAt: 1, value: 100 })
+  assert.equal(points[1].value, 120)
+  assert.deepEqual(points.at(-1), { createdAt: NOW, value: 80 })
+  assert.ok(points.length <= 1025)
 })
 
 test('the supplied 1RM percentage table is complete and exact at key points', () => {

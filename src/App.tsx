@@ -926,7 +926,7 @@ function App() {
   const [passwordDialog, setPasswordDialog] = useState<PasswordDialog | null>(null)
   const [programDialog, setProgramDialog] = useState<ProgramDialog | null>(null)
   const [workoutName, setWorkoutName] = useState('')
-  const [progressProgramOpen, setProgressProgramOpen] = useState(false)
+  const [progressDialog, setProgressDialog] = useState<'program' | 'strength' | null>(null)
   const [editingProgramWorkoutId, setEditingProgramWorkoutId] = useState<string | null>(null)
   const [plannerExpandedId, setPlannerExpandedId] = useState('')
   // When this device last completed a successful sync — shown on the home account row.
@@ -1038,7 +1038,7 @@ function App() {
     syncConflict !== null ||
     startDialogOpen ||
     programDialog !== null ||
-    progressProgramOpen
+    progressDialog !== null
   const overlayCount = (editMode ? 1 : 0) + (dialogOpen ? 1 : 0)
   const editModeRef = useRef(editMode)
   editModeRef.current = editMode
@@ -2596,7 +2596,7 @@ function App() {
     setDurationDialog(null)
     setRecoveryDialog(null)
     setProgramDialog(null)
-    setProgressProgramOpen(false)
+    setProgressDialog(null)
     if (syncConflictRef.current) void cancelSyncConflict()
   }
 
@@ -5022,8 +5022,8 @@ function App() {
               completedSessionIds={completedSessionIds}
               programs={data.programs}
               activeProgramId={data.activeProgramId}
-              programOpen={progressProgramOpen}
-              onProgramChange={setProgressProgramOpen}
+              dialog={progressDialog}
+              onDialogChange={setProgressDialog}
               exerciseId={screen.exercise?.id}
               onOpenExercise={(id, name) => navigate({ name: 'progress-analysis', exercise: { id, name } })}
               onOpenWorkout={({ sessionId, groupId, variantId }) => {

@@ -287,7 +287,8 @@ test('replacing a lift starts its own history and blank exercise drafts cannot b
   await expect(page.locator('.progress-row small')).toHaveCount(0)
   await expect(button(page, /Machine chest press/)).toHaveAccessibleName(/0 kg · Done/)
   await button(page, /Incline Dumbbell Press/).click()
-  await page.locator('.progress-latest-attempt').click()
+  await expect(page.locator('.progress-latest-attempt')).toHaveCount(0)
+  await page.locator('.progress-attempt-list button').click()
   await expect(active.locator('.ws-item-head')).toContainText('Failed')
   await expect(active.locator('.ws-name')).toHaveText('Incline Dumbbell Press')
 })
@@ -556,7 +557,9 @@ test('adding a workout is a draft and removing a named day preserves old attempt
   await page.reload()
   await button(page, /Progress Stats/).click()
   await button(page, /Incline Dumbbell Press/).click()
-  await expect(page.locator('.progress-latest-attempt')).toContainText('32 kg per hand · Failed')
+  const attempt = page.locator('.progress-attempt-list button')
+  await expect(attempt).toContainText('32 kg per hand')
+  await expect(attempt.locator('.result-failed')).toHaveText('Failed')
 })
 
 async function syncedAccount(page: Page) {
@@ -653,12 +656,12 @@ test('a later start cannot silently overwrite a different open account workout',
   expect((await read(page)).sessions[0].id).toBe('other-phone')
 })
 
-async function seedPresses(page: Page, days: number[]) {
-  await page.evaluate(days => {
+async function seedPresses(page: Page, days: number[], result: 'success' | 'failure' = 'failure') {
+  await page.evaluate(({ days, result }) => {
     const id = 'incline-db-chest-press'
     const sessions = days.map((age, n) => {
       const createdAt = Date.now() - age * 86_400_000
-      const entry = { weight: age < 0 ? 90 : 32.25 - n, reps: 10, result: age < 0 ? 'success' : 'failure', perHand: true }
+      const entry = { weight: age < 0 ? 90 : 32.25 - n, reps: 10, result: age < 0 ? 'success' : result, perHand: true }
       return {
         id: 'press-' + n, createdAt, finishedAt: createdAt + 3_600_000, workoutId: 'workout-a',
         groupEntries: { [id]: { activeVariantId: id, entries: { [id]: entry } } },
@@ -666,7 +669,7 @@ async function seedPresses(page: Page, days: number[]) {
     })
     localStorage.setItem('fitness-hub-v1', JSON.stringify({ sessions }))
     localStorage.setItem('fitness-hub-v1-updated-at', String(Date.now()))
-  }, days)
+  }, { days, result })
   await page.reload()
   await expect(button(page, /History .*workout/)).toBeVisible()
 }
@@ -698,23 +701,24 @@ test('Progress distinguishes an identically named replacement from its retired l
   await button(page, /Progress Stats/).click()
   await expect(page.locator('.progress-row small')).toHaveText(['Workout A', 'Workout A · Retired'])
   await button(page, /Incline Dumbbell Press .*Retired/).click()
-  await expect(page.locator('.progress-latest-main')).toContainText('32.25 kg')
+  await expect(page.locator('.progress-attempt-list button')).toContainText('32.25 kg')
+  await expect(page.locator('.progress-attempt-list .result-failed')).toHaveText('Failed')
 })
 
 test('changing the Progress period keeps a visible selection and forgets a filtered one', async ({ page }) => {
-  await seedPresses(page, [1, 21, 140])
+  await seedPresses(page, [1, 21, 140], 'success')
   await button(page, /Progress Stats/).click()
   await button(page, /Incline Dumbbell Press/).click()
   await button(page, 'Last 3 months').click()
-  const oldest = page.locator('.progress-point').first()
+  const chart = page.locator('.progress-chart')
   const row = page.locator('.progress-latest-main')
-  await oldest.click()
+  await chart.press('Home')
   await expect(row).toContainText('31.25 kg')
-  await page.getByText('View other attempts').click()
+  await page.getByText('View all 2 attempts').click()
   await button(page, 'Last 6 months').click()
   await expect(row).toContainText('31.25 kg')
   await expect(page.locator('.progress-attempts')).not.toHaveAttribute('open', '')
-  await oldest.click()
+  await chart.press('Home')
   await expect(row).toContainText('30.25 kg')
   await button(page, 'Last 3 months').click()
   await expect(row).toContainText('32.25 kg')
@@ -735,10 +739,10 @@ test('a future record cannot supply the weight for a previous failed attempt', a
 })
 
 test('changing measure keeps the selected eligible attempt', async ({ page }) => {
-  await seedPresses(page, [1, 21])
+  await seedPresses(page, [1, 21], 'success')
   await button(page, /Progress Stats/).click()
   await button(page, /Incline Dumbbell Press/).click()
-  await page.locator('.progress-point').first().click()
+  await page.locator('.progress-chart').press('Home')
   const row = page.locator('.progress-latest-main')
   await expect(row).toContainText('31.25 kg')
   await button(page, 'Estimated 1RM').click()

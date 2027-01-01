@@ -64,7 +64,7 @@ test('Progress rows use the same press feedback as Home and respect reduced moti
   }
   await page.getByRole('button', { name: /Start workout/ }).click()
   await page.getByRole('button', { name: /Up next Workout A/ }).click()
-  await page.locator('.ws-item.open').getByRole('button', { name: 'Failed' }).click()
+  await page.locator('.ws-item.open').getByRole('button', { name: 'Done', exact: true }).click()
   await page.getByRole('button', { name: 'Back', exact: true }).click()
   const feedback = await press(home)
   expect(feedback).not.toBe('none')
@@ -75,6 +75,7 @@ test('Progress rows use the same press feedback as Home and respect reduced moti
 })
 
 test('two consecutive training days have two distinct chart dates', async ({ page }) => {
+  await page.clock.setFixedTime(new Date(2026, 9, 15, 12))
   await page.addInitScript(() => {
     const id = 'incline-db-chest-press'
     const sessions = [2, 1].map(day => {
@@ -94,12 +95,40 @@ test('two consecutive training days have two distinct chart dates', async ({ pag
   await expect(periods).toHaveCount(4)
   expect(await periods.evaluateAll(buttons => buttons.every(b => b.scrollWidth <= b.clientWidth && b.clientHeight <= 48))).toBe(true)
   await page.getByRole('button', { name: /Incline Dumbbell Press/ }).click()
-  await expect(page.locator('.progress-point')).toHaveCount(2)
+  await expect(page.locator('.progress-chart circle')).toHaveCount(0)
+  await expect(page.locator('.progress-chart .progress-series-path')).toHaveAttribute('d', /^M[^ML]+L[^ML]+$/)
   expect(await page.locator('.progress-measure button').evaluateAll(buttons =>
     buttons.every(b => b.scrollWidth <= b.clientWidth))).toBe(true)
   const dates = await page.locator('.progress-x-label').allTextContents()
   expect(dates).toHaveLength(2)
   expect(new Set(dates).size).toBe(2)
+})
+
+test('only unweighted lifts leave overall strength empty while their timeline shows full years', async ({ page }) => {
+  await page.clock.setFixedTime(new Date(2027, 0, 3, 12))
+  await page.addInitScript(() => {
+    const id = 'ab-wheel'
+    const sessions = [new Date(2026, 9, 3, 12), new Date(2026, 11, 27, 12), new Date(2027, 0, 1, 12)]
+      .map((date, index) => {
+        const createdAt = date.getTime()
+        const entry = { weight: 0, reps: 10, result: 'success', perHand: false }
+        return {
+          id: 'zero-' + index, workoutId: 'workout-a', createdAt, finishedAt: createdAt + 3_600_000,
+          groupEntries: { [id]: { activeVariantId: id, entries: { [id]: entry } } },
+        }
+      })
+    localStorage.setItem('fitness-hub-v1', JSON.stringify({ sessions }))
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: /Progress Stats/ }).click()
+  await expect(page.locator('.strength-trend .progress-chart')).toHaveCount(0)
+  const wheel = page.getByRole('button', { name: /Ab Wheel Rollout/ })
+  await expect(wheel.locator('.progress-preview')).toBeVisible()
+  await wheel.click()
+  const dates = page.locator('.progress-chart .progress-x-label')
+  await expect(dates.first()).toHaveText('Oct 2026')
+  await expect(dates.last()).toHaveText('Jan 2027')
+  await expect(page.locator('.progress-latest-attempt')).toContainText('0 kg total · Done')
 })
 
 test('switching recovery views keeps focus inside and Escape returns to Settings', async ({ page }) => {

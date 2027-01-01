@@ -3,11 +3,45 @@
 .progress-card {
   padding: var(--space-4);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
   overflow: hidden;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius-card);
+}
+
+.strength-trend {
+  padding-top: var(--space-2);
+}
+
+.strength-title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.strength-title h2 {
+  font-size: var(--fs-body);
+  letter-spacing: -.02em;
+  margin: 0;
+}
+
+.strength-title button {
+  display: grid;
+  place-items: center;
+  width: var(--tap);
+  min-height: var(--tap);
+  background: transparent;
+  color: var(--muted);
+  border: none;
+  border-radius: var(--radius-control);
+  cursor: pointer;
+}
+
+.strength-trend .progress-empty {
+  padding: 0 0 var(--space-4);
+  text-align: left;
 }
 
 .progress-program {
@@ -218,12 +252,10 @@
   height: auto;
   display: block;
   overflow: visible;
-}
-
-.progress-chart.interactive {
   touch-action: pan-y pinch-zoom;
   user-select: none;
   cursor: crosshair;
+  scroll-margin-top: calc(80px + env(safe-area-inset-top));
 }
 
 .progress-grid-line {
@@ -241,15 +273,9 @@
   vector-effect: non-scaling-stroke;
 }
 
-.progress-point {
-  fill: var(--accent-text);
-  stroke: var(--accent-text);
-  stroke-width: 2;
-  vector-effect: non-scaling-stroke;
-}
-
-.progress-series.dense .progress-point {
-  stroke-width: 1.5;
+.progress-baseline line {
+  stroke: var(--accent-line);
+  stroke-dasharray: 4 4;
 }
 
 .progress-selection {
@@ -258,15 +284,26 @@
   vector-effect: non-scaling-stroke;
 }
 
-.progress-point.failed {
-  fill: var(--surface);
-}
-
 .progress-chart text {
   fill: var(--muted);
-  /* SVG labels share a fixed 320-unit viewBox with the plot. */
-  font-size: min(var(--fs-meta), 18px);
+  font-size: min(var(--fs-meta), 14px);
   font-weight: var(--fw-semibold);
+}
+
+.progress-baseline text {
+  fill: var(--accent-on-soft);
+}
+
+.progress-tooltip {
+  pointer-events: none;
+}
+
+.progress-tooltip rect {
+  fill: var(--surface-3);
+}
+
+.progress-tooltip text {
+  fill: var(--text);
 }
 
 .progress-chart-unit {
@@ -318,6 +355,7 @@
   background: var(--surface);
   font-size: var(--fs-label);
   font-weight: var(--fw-semibold);
+  text-align: center;
 }
 
 .progress-text-action {
@@ -431,6 +469,8 @@
 .progress-attempt-list em { font-size: var(--fs-meta); font-weight: var(--fw-semibold); }
 .progress-attempt-list .progress-picker-chevron { transform: translateX(-2px) rotate(-45deg); }
 
+.strength-title button:focus-visible,
+.progress-chart:focus-visible,
 .progress-text-action:focus-visible,
 .progress-latest-attempt:focus-visible,
 .progress-attempts summary:focus-visible,
